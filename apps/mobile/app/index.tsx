@@ -47,7 +47,7 @@ export default function ReelsScreen() {
   }, []);
 
   return (
-    <ResponsiveShell maxWidth={420}>
+    <ResponsiveShell activeNav="reels" variant="stage">
       <View style={styles.body}>
         {loaded && items.length === 0 ? (
           <View style={styles.empty}>

@@ -1,5 +1,5 @@
 import React, { memo } from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { Pressable, Text, View, useWindowDimensions } from 'react-native';
 import { useRouter } from 'expo-router';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { Icon, type IconName } from './Icon';
@@ -22,9 +22,18 @@ const TABS: readonly {
   { id: 'saved', label: 'Saved', icon: 'saved', href: '/saved' },
 ];
 
+/**
+ * Mobile & tablet bottom navigation (< 960px).
+ * Hidden automatically on desktop where `DesktopSidebar` provides navigation.
+ */
 export const BottomNav = memo(function BottomNav({ active }: BottomNavProps) {
   const router = useRouter();
   const { theme } = useUnistyles();
+  const { width } = useWindowDimensions();
+
+  if (width >= 960) {
+    return null;
+  }
 
   return (
     <View style={styles.bar}>
@@ -39,11 +48,11 @@ export const BottomNav = memo(function BottomNav({ active }: BottomNavProps) {
                 router.replace(tab.href);
               }
             }}
-            style={styles.tab}
+            style={({ hovered }) => [styles.tab, hovered && !selected && styles.tabHover]}
             accessibilityRole="tab"
             accessibilityState={{ selected }}
           >
-            <Icon name={tab.icon} size={20} color={color} filled={selected} />
+            <Icon name={tab.icon} size={18} color={color} filled={selected} />
             <Text style={[styles.label, { color }, selected && styles.labelActive]}>
               {tab.label}
             </Text>
@@ -60,8 +69,9 @@ const styles = StyleSheet.create((theme) => ({
     borderTopWidth: 1,
     borderTopColor: theme.colors.outlineVariant,
     backgroundColor: theme.colors.canvas,
-    paddingHorizontal: theme.spacing.page,
-    paddingVertical: theme.spacing.sm,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    gap: 4,
   },
   tab: {
     flex: 1,
@@ -69,12 +79,15 @@ const styles = StyleSheet.create((theme) => ({
     justifyContent: 'center',
     gap: 4,
     paddingVertical: 4,
+    borderRadius: 8,
+  },
+  tabHover: {
+    backgroundColor: theme.colors.surfaceVariant,
   },
   label: {
     fontFamily: theme.fonts.body,
     fontSize: 12,
     lineHeight: 16,
-    letterSpacing: 0.2,
     fontWeight: '500',
   },
   labelActive: {

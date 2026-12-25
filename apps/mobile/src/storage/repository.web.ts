@@ -20,6 +20,7 @@ import {
   normalizeStatsForDate,
   recordSlideReadStats,
 } from '../stats/statsLogic';
+import { deletePdfBlob } from '../pdf/pdfBlobStore';
 import {
   deriveBookmarkId,
   deriveHighlightId,
@@ -141,6 +142,7 @@ export const scrollRepository: ScrollRepository = {
       store.put({ ...existing, deletedAt: nowIso, updatedAt: nowIso });
     }
     await txDone(tx);
+    void deletePdfBlob(id);
   },
 
   async getSlides(documentId) {

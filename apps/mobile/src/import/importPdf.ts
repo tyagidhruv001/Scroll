@@ -1,6 +1,7 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { Directory, File, FileMode, Paths } from 'expo-file-system';
 import type { DocumentMeta } from '@scroll/contracts';
+import type { ExtractPdfProgress } from '../pdf/extractPdf';
 import { scrollRepository } from '../storage/repository';
 import {
   buildImportedDocumentRecord,
@@ -10,7 +11,7 @@ import {
 export type ImportPdfResult =
   | { status: 'canceled' }
   | { status: 'error'; message: string }
-  | { status: 'imported'; document: DocumentMeta };
+  | { status: 'imported'; document: DocumentMeta; truncated?: boolean };
 
 /**
  * Native PDF import flow:
@@ -19,7 +20,22 @@ export type ImportPdfResult =
  * - Computes native SHA-256 digest without loading PDF bytes into JS heap
  * - Copies verified file to app-private `pdfs/<sha256>.pdf` (no original filename on disk)
  */
-export async function pickAndImportPdf(): Promise<ImportPdfResult> {
+export async function importPdfFile(
+  _file: unknown,
+  _onProgress?: (progress: ExtractPdfProgress) => void,
+  _signal?: AbortSignal,
+  _displayName?: string,
+): Promise<ImportPdfResult> {
+  return {
+    status: 'error',
+    message: 'Drag-and-drop file import is available on Web only.',
+  };
+}
+
+export async function pickAndImportPdf(
+  _onProgress?: (progress: ExtractPdfProgress) => void,
+  _signal?: AbortSignal,
+): Promise<ImportPdfResult> {
   const result = await DocumentPicker.getDocumentAsync({
     type: 'application/pdf',
     copyToCacheDirectory: true,

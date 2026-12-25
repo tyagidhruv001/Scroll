@@ -2,8 +2,10 @@ import React, { memo, useRef } from 'react';
 import {
   Image,
   Pressable,
+  ScrollView,
   Text,
   View,
+  useWindowDimensions,
   type GestureResponderEvent,
 } from 'react-native';
 import Animated, {
@@ -34,6 +36,7 @@ interface ReelCardProps {
   onToggleLike: () => void;
   onToggleBookmark: () => void;
   onOpenNote: () => void;
+  onOpenPdf: () => void;
   onOpenJump: () => void;
   onShare: () => void;
   onSingleTap?: () => void;
@@ -65,11 +68,13 @@ export const ReelCard = memo(function ReelCard({
   onToggleLike,
   onToggleBookmark,
   onOpenNote,
+  onOpenPdf,
   onOpenJump,
   onShare,
   onSingleTap,
 }: ReelCardProps) {
   const { theme } = useUnistyles();
+  const { width } = useWindowDimensions();
   const lastTapRef = useRef(0);
   const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -79,6 +84,7 @@ export const ReelCard = memo(function ReelCard({
   const stampY = useSharedValue(0);
 
   const isCompact = height > 0 && height < 460;
+  const isWide = width >= 720;
   const isChapter = slide.variant === 'chapter';
 
   const cardBg = isChapter ? theme.colors.primary : theme.colors.surface;
@@ -94,12 +100,20 @@ export const ReelCard = memo(function ReelCard({
     : theme.colors.outlineVariant;
 
   const padInner =
-    isCompact || density === 'compact' ? 16 : density === 'airy' ? 28 : 22;
-  const headlineBase = isCompact ? 26 : 32;
+    isCompact || density === 'compact'
+      ? 16
+      : density === 'airy'
+        ? isWide
+          ? 36
+          : 28
+        : isWide
+          ? 28
+          : 20;
+  const headlineBase = isCompact ? 24 : isWide ? 36 : 30;
   const headingSize = Math.round(headlineBase * fontScale);
-  const headingLh = Math.round((headlineBase + 5) * fontScale);
-  const bodySize = Math.round((isCompact ? 15 : 17) * fontScale);
-  const bodyLh = Math.round((isCompact ? 22 : 26) * fontScale);
+  const headingLh = Math.round((headlineBase + 6) * fontScale);
+  const bodySize = Math.round((isCompact ? 15 : isWide ? 18 : 16) * fontScale);
+  const bodyLh = Math.round((isCompact ? 22 : isWide ? 28 : 24) * fontScale);
 
   const activeBody =
     contentMode === 'summary'
@@ -158,7 +172,7 @@ export const ReelCard = memo(function ReelCard({
   }));
 
   return (
-    <View style={[styles.viewportRow, { height }]}>
+    <View style={[styles.viewportRow, { height, paddingHorizontal: isWide ? 24 : 16 }]}>
       {/* Main Rounded Editorial Card */}
       <Pressable
         onPress={handlePress}
@@ -167,17 +181,23 @@ export const ReelCard = memo(function ReelCard({
           {
             backgroundColor: cardBg,
             borderColor: cardBorder,
-            padding: padInner,
           },
         ]}
       >
+        <ScrollView
+          nestedScrollEnabled
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={[styles.cardInner, { padding: padInner }]}
+        >
         <View style={styles.topSection}>
           {/* Source Metadata Row */}
           <View style={styles.metaRow}>
             <Pressable
-              onPress={onOpenJump}
-              style={[
+              onPress={onOpenPdf}
+              accessibilityLabel={`View original PDF page ${slide.anchor.sourcePageIndex + 1}`}
+              style={({ hovered }) => [
                 styles.pageChip,
+                hovered && styles.pageChipHover,
                 {
                   backgroundColor: cardSubBg,
                   borderColor: cardBorder,
@@ -255,7 +275,7 @@ export const ReelCard = memo(function ReelCard({
           >
             <View style={styles.takeawayHeader}>
               <Text style={[styles.takeawayLabel, { color: cardMuted }]}>
-                KEY TAKEAWAY
+                Key takeaway
               </Text>
               <Icon name="quote" size={14} color={cardFg} />
             </View>
@@ -267,6 +287,7 @@ export const ReelCard = memo(function ReelCard({
             </Text>
           </View>
         ) : null}
+        </ScrollView>
 
         {/* Double-tap GPU Bookmark Stamp */}
         <Animated.View
@@ -310,7 +331,7 @@ export const ReelCard = memo(function ReelCard({
           <CircleAction
             icon="pdf"
             label="PDF"
-            onPress={onOpenJump}
+            onPress={onOpenPdf}
           />
           <CircleAction
             icon="share"
@@ -342,8 +363,9 @@ const CircleAction = memo(function CircleAction({
     <View style={styles.railItem}>
       <Pressable
         onPress={onPress}
-        style={[
+        style={({ hovered }) => [
           styles.circleBtn,
+          hovered && !filled && styles.circleBtnHover,
           filled && styles.circleBtnFilled,
         ]}
         hitSlop={6}
@@ -367,20 +389,22 @@ const styles = StyleSheet.create((theme) => ({
     width: '100%',
     flexDirection: 'row',
     alignItems: 'stretch',
-    paddingHorizontal: theme.spacing.page,
-    paddingVertical: theme.spacing.sm,
-    gap: 10,
+    paddingVertical: 12,
+    gap: 12,
   },
   card: {
     flex: 1,
     borderWidth: 1,
-    borderRadius: theme.radius.xl,
-    justifyContent: 'space-between',
-    gap: 16,
+    borderRadius: 16,
     overflow: 'hidden',
   },
+  cardInner: {
+    flexGrow: 1,
+    justifyContent: 'space-between',
+    gap: 20,
+  },
   topSection: {
-    gap: 14,
+    gap: 16,
   },
   metaRow: {
     flexDirection: 'row',
@@ -395,11 +419,14 @@ const styles = StyleSheet.create((theme) => ({
     paddingHorizontal: 10,
     paddingVertical: 4,
   },
+  pageChipHover: {
+    opacity: 0.78,
+  },
   pageChipText: {
     fontFamily: theme.fonts.mono,
     fontSize: 11,
     lineHeight: 14,
-    letterSpacing: 0.3,
+    letterSpacing: 0.2,
     fontWeight: '500',
     fontVariant: ['tabular-nums'],
   },
@@ -413,7 +440,7 @@ const styles = StyleSheet.create((theme) => ({
   headline: {
     fontFamily: theme.fonts.display,
     fontWeight: '400',
-    letterSpacing: -0.25,
+    letterSpacing: -0.3,
   },
   body: {
     fontFamily: theme.fonts.body,
@@ -421,14 +448,14 @@ const styles = StyleSheet.create((theme) => ({
   },
   figureImage: {
     width: '100%',
-    height: 150,
-    borderRadius: theme.radius.DEFAULT,
+    height: 160,
+    borderRadius: 10,
   },
   takeawayBox: {
     borderWidth: 1,
-    borderRadius: theme.radius.DEFAULT,
-    padding: 14,
-    gap: 6,
+    borderRadius: 10,
+    padding: 16,
+    gap: 8,
   },
   takeawayHeader: {
     flexDirection: 'row',
@@ -436,11 +463,10 @@ const styles = StyleSheet.create((theme) => ({
     justifyContent: 'space-between',
   },
   takeawayLabel: {
-    fontFamily: theme.fonts.mono,
-    fontSize: 11,
-    lineHeight: 14,
-    letterSpacing: 0.5,
-    fontWeight: '500',
+    fontFamily: theme.fonts.body,
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
   },
   takeawayText: {
     fontFamily: theme.fonts.body,
@@ -470,14 +496,18 @@ const styles = StyleSheet.create((theme) => ({
     gap: 4,
   },
   circleBtn: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     borderWidth: 1,
     borderColor: theme.colors.outlineVariant,
     backgroundColor: theme.colors.surface,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  circleBtnHover: {
+    backgroundColor: theme.colors.surfaceVariant,
+    borderColor: theme.colors.outline,
   },
   circleBtnFilled: {
     backgroundColor: theme.colors.primary,

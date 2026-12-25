@@ -22,6 +22,7 @@ export const uiState$ = observable({
   contentMode: 'summary' as ReelContentMode,
   readerHudVisible: false,
   isImporting: false,
+  importProgress: null as { currentPage: number; totalPages: number } | null,
   importError: null as string | null,
   toastMessage: null as string | null,
   libraryRevision: 0,

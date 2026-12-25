@@ -1,9 +1,7 @@
 /**
- * Pure TypeScript PDF-to-Reel core (zero RN / Node / DOM / Drizzle imports).
- * Full column sort, header/footer strip, hyphenation repair, heading detection,
- * viewport-fit chunking, and sourcePageIndex anchor mapping land in T4.
+ * Pure TypeScript PDF-to-Reel core (zero RN / Node / DOM / Drizzle / Zod imports).
  */
-export const REEL_CORE_VERSION = '0.0.0-t0';
+export const REEL_CORE_VERSION = '0.1.0';
 
 const PDF_MAGIC = [0x25, 0x50, 0x44, 0x46, 0x2d] as const; // "%PDF-"
 
@@ -21,3 +19,33 @@ export function hasPdfMagicBytes(header: Uint8Array): boolean {
   }
   return true;
 }
+
+export type {
+  RawPageInput,
+  RawTextBlock,
+  ReelSlideAnchor,
+  ReelSlideKind,
+  ReelSlideOutput,
+  ReelSlideVariant,
+  ReflowOptions,
+} from './types';
+
+export {
+  FOOTER_BAND_RATIO,
+  HEADER_BAND_RATIO,
+  detectRepeatedHeadersFooters,
+  sortBlocksByReadingOrder,
+} from './layout';
+export {
+  cleanText,
+  computeMedianFontSize,
+  extractTakeaway,
+  isChapterHeading,
+  isHeadingBlock,
+  normalizeHeaderFooterKey,
+  repairHyphenation,
+  splitIntoSentences,
+  summarizeForKeyPoints,
+  truncateAtWordBoundary,
+} from './text';
+export { reflowPagesToSlides } from './chunker';

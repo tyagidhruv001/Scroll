@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Pressable, ScrollView, Text, View } from 'react-native';
+import { Pressable, ScrollView, Text, View, useWindowDimensions } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useSelector } from '@legendapp/state/react';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
@@ -14,7 +14,9 @@ import {
 import { uiState$ } from '../src/state/uiState';
 import { scrollRepository } from '../src/storage/repository';
 import { Icon } from '../src/ui/Icon';
+import { Keycap } from '../src/ui/Keycap';
 import { ResponsiveShell } from '../src/ui/ResponsiveShell';
+import { syncWebThemeSurface } from '../src/ui/webTheme';
 import { applyReaderThemeMode } from '../src/unistyles';
 
 const THEME_OPTIONS: readonly { id: ReaderThemeMode; label: string }[] = [
@@ -39,6 +41,8 @@ const SCALE_LABELS: Record<number, string> = {
 export default function SettingsScreen() {
   const router = useRouter();
   const { theme } = useUnistyles();
+  const { width } = useWindowDimensions();
+  const isWide = width >= 860;
 
   const themeMode = useSelector(uiState$.themeMode);
   const fontScale = useSelector(uiState$.fontScale);
@@ -71,6 +75,7 @@ export default function SettingsScreen() {
     (mode: ReaderThemeMode) => {
       uiState$.themeMode.set(mode);
       applyReaderThemeMode(mode);
+      syncWebThemeSurface(mode);
       void persistPatch({ themeMode: mode });
     },
     [persistPatch],
@@ -119,8 +124,8 @@ export default function SettingsScreen() {
   }, []);
 
   return (
-    <ResponsiveShell maxWidth={420}>
-      <View style={styles.header}>
+    <ResponsiveShell activeNav="settings" variant="workspace">
+      <View style={[styles.header, isWide && styles.headerWide]}>
         <Pressable
           onPress={() => router.back()}
           style={styles.circleBtn}
@@ -132,29 +137,51 @@ export default function SettingsScreen() {
         <View style={styles.spacer} />
       </View>
 
-      <ScrollView contentContainerStyle={styles.body}>
-        <View style={styles.section}>
-          <Text style={styles.sectionLabel}>APPEARANCE</Text>
-          <View style={styles.optionRow}>
-            {THEME_OPTIONS.map((opt) => {
-              const selected = themeMode === opt.id;
-              return (
-                <Pressable
-                  key={opt.id}
-                  onPress={() => setTheme(opt.id)}
-                  style={selected ? styles.optionActive : styles.option}
-                >
-                  <Text style={selected ? styles.optionActiveText : styles.optionText}>
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
+      <ScrollView contentContainerStyle={[styles.body, isWide && styles.bodyWide]}>
+        <View style={isWide ? styles.gridRow : styles.stack}>
+          <View style={[styles.panel, isWide && styles.half]}>
+            <Text style={styles.sectionLabel}>Appearance</Text>
+            <View style={styles.optionRow}>
+              {THEME_OPTIONS.map((opt) => {
+                const selected = themeMode === opt.id;
+                return (
+                  <Pressable
+                    key={opt.id}
+                    onPress={() => setTheme(opt.id)}
+                    style={selected ? styles.optionActive : styles.option}
+                  >
+                    <Text style={selected ? styles.optionActiveText : styles.optionText}>
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+
+          <View style={[styles.panel, isWide && styles.half]}>
+            <Text style={styles.sectionLabel}>Card density</Text>
+            <View style={styles.optionRow}>
+              {DENSITY_OPTIONS.map((opt) => {
+                const selected = density === opt.id;
+                return (
+                  <Pressable
+                    key={opt.id}
+                    onPress={() => setDensity(opt.id)}
+                    style={selected ? styles.optionActive : styles.option}
+                  >
+                    <Text style={selected ? styles.optionActiveText : styles.optionText}>
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
           </View>
         </View>
 
-        <View style={styles.section}>
-          <Text style={styles.sectionLabel}>TEXT SIZE</Text>
+        <View style={styles.panel}>
+          <Text style={styles.sectionLabel}>Text size</Text>
           <View style={styles.optionRow}>
             {FONT_SCALE_PRESETS.map((preset) => {
               const selected = Math.abs(fontScale - preset) < 0.02;
@@ -192,93 +219,94 @@ export default function SettingsScreen() {
           </View>
         </View>
 
-        <View style={styles.section}>
-          <Text style={styles.sectionLabel}>CARD DENSITY</Text>
-          <View style={styles.optionRow}>
-            {DENSITY_OPTIONS.map((opt) => {
-              const selected = density === opt.id;
-              return (
-                <Pressable
-                  key={opt.id}
-                  onPress={() => setDensity(opt.id)}
-                  style={selected ? styles.optionActive : styles.option}
-                >
-                  <Text style={selected ? styles.optionActiveText : styles.optionText}>
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-
-        <View style={styles.section}>
-          <Text style={styles.sectionLabel}>DAILY SLIDE GOAL</Text>
-          <View style={styles.optionRow}>
-            {DAILY_GOAL_PRESETS.map((goal) => {
-              const selected = dailyGoal === goal;
-              return (
-                <Pressable
-                  key={goal}
-                  onPress={() => setGoal(goal)}
-                  style={selected ? styles.optionActive : styles.option}
-                >
-                  <Text style={selected ? styles.optionActiveText : styles.optionText}>
-                    {goal}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-
-        <View style={styles.section}>
-          <Text style={styles.sectionLabel}>CONTROLS</Text>
-          <ToggleRow label="Right action rail" value={showRightRail} onPress={toggleRail} />
-          <ToggleRow
-            label="Double-tap to save"
-            value={doubleTapBookmark}
-            onPress={toggleDoubleTap}
-          />
-        </View>
-
-        <View style={styles.section}>
-          <Text style={styles.sectionLabel}>LOCAL STORAGE</Text>
-          <View style={styles.infoBox}>
-            <Text style={styles.infoLine}>Documents: {counts.docs}</Text>
-            <Text style={styles.infoLine}>Saved: {counts.bookmarks}</Text>
-            <Text style={styles.infoLine}>Notes: {counts.notes}</Text>
-            <Text style={styles.infoLine}>
-              Max PDF: {Math.round(PDF_SECURITY_LIMITS.maxPdfBytes / (1024 * 1024))} MB · Bitmap cap:{' '}
-              {PDF_SECURITY_LIMITS.maxBitmapWidthPx}px
-            </Text>
-          </View>
-
-          {confirmReset ? (
+        <View style={isWide ? styles.gridRow : styles.stack}>
+          <View style={[styles.panel, isWide && styles.half]}>
+            <Text style={styles.sectionLabel}>Daily slide goal</Text>
             <View style={styles.optionRow}>
-              <Pressable onPress={() => void handleResetStats()} style={styles.optionActive}>
-                <Text style={styles.optionActiveText}>Confirm reset</Text>
-              </Pressable>
-              <Pressable onPress={() => setConfirmReset(false)} style={styles.option}>
-                <Text style={styles.optionText}>Cancel</Text>
-              </Pressable>
+              {DAILY_GOAL_PRESETS.map((goal) => {
+                const selected = dailyGoal === goal;
+                return (
+                  <Pressable
+                    key={goal}
+                    onPress={() => setGoal(goal)}
+                    style={selected ? styles.optionActive : styles.option}
+                  >
+                    <Text style={selected ? styles.optionActiveText : styles.optionText}>
+                      {goal}
+                    </Text>
+                  </Pressable>
+                );
+              })}
             </View>
-          ) : (
-            <Pressable onPress={() => setConfirmReset(true)} style={styles.option}>
-              <Text style={styles.optionText}>Reset reading streak &amp; stats</Text>
-            </Pressable>
-          )}
+          </View>
+
+          <View style={[styles.panel, isWide && styles.half]}>
+            <Text style={styles.sectionLabel}>Controls</Text>
+            <ToggleRow label="Right action rail" value={showRightRail} onPress={toggleRail} />
+            <ToggleRow
+              label="Double-tap to save"
+              value={doubleTapBookmark}
+              onPress={toggleDoubleTap}
+            />
+          </View>
         </View>
 
-        <View style={styles.section}>
-          <Text style={styles.sectionLabel}>KEYBOARD SHORTCUTS (WEB)</Text>
-          <View style={styles.infoBox}>
-            <Text style={styles.infoLine}>↑ / ↓ · j / k · Space — previous / next</Text>
-            <Text style={styles.infoLine}>l — like · b — save · n — note · p — jump</Text>
+        <View style={isWide ? styles.gridRow : styles.stack}>
+          <View style={[styles.panel, isWide && styles.half]}>
+            <Text style={styles.sectionLabel}>Local storage</Text>
+            <View style={styles.infoBox}>
+              <Text style={styles.infoLine}>Documents: {counts.docs}</Text>
+              <Text style={styles.infoLine}>Saved: {counts.bookmarks}</Text>
+              <Text style={styles.infoLine}>Notes: {counts.notes}</Text>
+              <Text style={styles.infoLine}>
+                Max PDF: {Math.round(PDF_SECURITY_LIMITS.maxPdfBytes / (1024 * 1024))} MB · Bitmap cap:{' '}
+                {PDF_SECURITY_LIMITS.maxBitmapWidthPx}px
+              </Text>
+            </View>
+
+            {confirmReset ? (
+              <View style={styles.optionRow}>
+                <Pressable onPress={() => void handleResetStats()} style={styles.optionActive}>
+                  <Text style={styles.optionActiveText}>Confirm reset</Text>
+                </Pressable>
+                <Pressable onPress={() => setConfirmReset(false)} style={styles.option}>
+                  <Text style={styles.optionText}>Cancel</Text>
+                </Pressable>
+              </View>
+            ) : (
+              <Pressable onPress={() => setConfirmReset(true)} style={styles.resetBtn}>
+                <Text style={styles.resetBtnText}>Reset reading streak and stats</Text>
+              </Pressable>
+            )}
+          </View>
+
+          <View style={[styles.panel, isWide && styles.half]}>
+            <Text style={styles.sectionLabel}>Keyboard shortcuts</Text>
+            <View style={styles.shortcutList}>
+              <ShortcutRow label="Previous / next slide" keys={['↑', '↓']} />
+              <ShortcutRow label="Search slides and notes" keys={['/', '⌘K']} />
+              <ShortcutRow label="Original PDF page" keys={['O']} />
+              <ShortcutRow label="Jump to slide grid" keys={['P']} />
+              <ShortcutRow label="Like · Save · Note" keys={['L', 'B', 'N']} />
+              <ShortcutRow label="Close sheet or modal" keys={['Esc']} />
+            </View>
           </View>
         </View>
       </ScrollView>
     </ResponsiveShell>
+  );
+}
+
+function ShortcutRow({ label, keys }: { label: string; keys: readonly string[] }) {
+  return (
+    <View style={styles.shortcutRow}>
+      <Text style={styles.shortcutLabel}>{label}</Text>
+      <View style={styles.shortcutKeys}>
+        {keys.map((k) => (
+          <Keycap key={k}>{k}</Keycap>
+        ))}
+      </View>
+    </View>
   );
 }
 
@@ -308,10 +336,13 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: theme.spacing.page,
-    paddingVertical: 14,
+    paddingHorizontal: 16,
+    paddingVertical: 16,
     borderBottomWidth: 1,
     borderBottomColor: theme.colors.outlineVariant,
+  },
+  headerWide: {
+    paddingHorizontal: 32,
   },
   circleBtn: {
     width: 36,
@@ -326,43 +357,65 @@ const styles = StyleSheet.create((theme) => ({
   title: {
     fontFamily: theme.fonts.display,
     color: theme.colors.text,
-    fontSize: 26,
-    lineHeight: 30,
+    fontSize: 28,
+    lineHeight: 32,
   },
   spacer: {
     width: 36,
   },
   body: {
-    padding: theme.spacing.page,
-    gap: 22,
+    padding: 16,
+    gap: 16,
     paddingBottom: 40,
   },
-  section: {
-    gap: 10,
+  bodyWide: {
+    padding: 32,
+    gap: 20,
   },
-  sectionLabel: {
-    fontFamily: theme.fonts.mono,
-    color: theme.colors.textSecondary,
-    fontSize: 11,
-    letterSpacing: 0.4,
-    fontWeight: '500',
+  stack: {
+    gap: 16,
   },
-  optionRow: {
+  gridRow: {
     flexDirection: 'row',
-    gap: 8,
+    gap: 16,
+    alignItems: 'stretch',
   },
-  option: {
+  half: {
     flex: 1,
+  },
+  panel: {
     borderWidth: 1,
     borderColor: theme.colors.outlineVariant,
     backgroundColor: theme.colors.surface,
-    borderRadius: theme.radius.full,
-    paddingVertical: 9,
+    borderRadius: 16,
+    padding: 20,
+    gap: 12,
+  },
+  sectionLabel: {
+    fontFamily: theme.fonts.body,
+    color: theme.colors.text,
+    fontSize: 14,
+    lineHeight: 20,
+    fontWeight: '600',
+  },
+  optionRow: {
+    flexDirection: 'row',
+    gap: 4,
+    padding: 4,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: theme.colors.outlineVariant,
+    backgroundColor: theme.colors.surfaceVariant,
+  },
+  option: {
+    flex: 1,
+    borderRadius: 6,
+    paddingVertical: 8,
     alignItems: 'center',
   },
   optionText: {
     fontFamily: theme.fonts.body,
-    color: theme.colors.text,
+    color: theme.colors.textSecondary,
     fontSize: 13,
     fontWeight: '500',
     fontVariant: ['tabular-nums'],
@@ -370,8 +423,8 @@ const styles = StyleSheet.create((theme) => ({
   optionActive: {
     flex: 1,
     backgroundColor: theme.colors.primary,
-    borderRadius: theme.radius.full,
-    paddingVertical: 9,
+    borderRadius: 6,
+    paddingVertical: 8,
     alignItems: 'center',
   },
   optionActiveText: {
@@ -385,9 +438,9 @@ const styles = StyleSheet.create((theme) => ({
     borderWidth: 1,
     borderColor: theme.colors.outlineVariant,
     backgroundColor: theme.colors.surfaceVariant,
-    borderRadius: theme.radius.lg,
+    borderRadius: 10,
     padding: 16,
-    gap: 6,
+    gap: 8,
   },
   previewTitle: {
     fontFamily: theme.fonts.display,
@@ -403,10 +456,10 @@ const styles = StyleSheet.create((theme) => ({
     justifyContent: 'space-between',
     borderWidth: 1,
     borderColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surface,
-    borderRadius: theme.radius.md,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
+    backgroundColor: theme.colors.surfaceVariant,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
   toggleLabel: {
     fontFamily: theme.fonts.body,
@@ -416,15 +469,16 @@ const styles = StyleSheet.create((theme) => ({
   },
   togglePillOn: {
     backgroundColor: theme.colors.primary,
-    borderRadius: theme.radius.full,
-    paddingHorizontal: 12,
+    borderRadius: 6,
+    paddingHorizontal: 10,
     paddingVertical: 4,
   },
   togglePillOff: {
     borderWidth: 1,
     borderColor: theme.colors.outlineVariant,
-    borderRadius: theme.radius.full,
-    paddingHorizontal: 12,
+    backgroundColor: theme.colors.surface,
+    borderRadius: 6,
+    paddingHorizontal: 10,
     paddingVertical: 4,
   },
   togglePillTextOn: {
@@ -443,14 +497,49 @@ const styles = StyleSheet.create((theme) => ({
     borderWidth: 1,
     borderColor: theme.colors.outlineVariant,
     backgroundColor: theme.colors.surfaceVariant,
-    borderRadius: theme.radius.md,
-    padding: 14,
-    gap: 6,
+    borderRadius: 10,
+    padding: 12,
+    gap: 4,
   },
   infoLine: {
     fontFamily: theme.fonts.mono,
     color: theme.colors.textSecondary,
     fontSize: 12,
     fontVariant: ['tabular-nums'],
+  },
+  resetBtn: {
+    borderWidth: 1,
+    borderColor: theme.colors.outlineVariant,
+    backgroundColor: theme.colors.surface,
+    borderRadius: 8,
+    paddingVertical: 10,
+    alignItems: 'center',
+  },
+  resetBtnText: {
+    fontFamily: theme.fonts.body,
+    color: theme.colors.text,
+    fontSize: 13,
+    fontWeight: '500',
+  },
+  shortcutList: {
+    gap: 8,
+  },
+  shortcutRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingVertical: 4,
+    borderBottomWidth: 1,
+    borderBottomColor: theme.colors.outlineVariant,
+  },
+  shortcutLabel: {
+    fontFamily: theme.fonts.body,
+    color: theme.colors.textSecondary,
+    fontSize: 13,
+  },
+  shortcutKeys: {
+    flexDirection: 'row',
+    gap: 4,
   },
 }));

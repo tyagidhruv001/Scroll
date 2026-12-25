@@ -8,13 +8,19 @@ import { ensureStarterLibrary } from '../src/content/seedHelper';
 import { uiState$ } from '../src/state/uiState';
 import { scrollRepository } from '../src/storage/repository';
 import { ensureWebEditorialFonts } from '../src/ui/fonts';
+import { syncWebThemeSurface } from '../src/ui/webTheme';
 import { applyReaderThemeMode } from '../src/unistyles';
 
 export default function RootLayout() {
   const themeMode = useSelector(uiState$.themeMode);
 
   useEffect(() => {
+    syncWebThemeSurface(themeMode);
+  }, [themeMode]);
+
+  useEffect(() => {
     ensureWebEditorialFonts();
+    syncWebThemeSurface(uiState$.themeMode.peek());
     let cancelled = false;
     scrollRepository
       .init()
@@ -31,6 +37,7 @@ export default function RootLayout() {
         uiState$.dailyGoal.set(prefs.dailyGoal);
         uiState$.libraryRevision.set((prev) => prev + 1);
         applyReaderThemeMode(prefs.themeMode);
+        syncWebThemeSurface(prefs.themeMode);
       })
       .catch(() => {
         // Keep safe defaults if local storage initialization fails.

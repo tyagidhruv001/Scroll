@@ -5,6 +5,7 @@ import {
   Text,
   TextInput,
   View,
+  useWindowDimensions,
 } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useSelector } from '@legendapp/state/react';
@@ -14,7 +15,10 @@ import { scrollRepository } from '../src/storage/repository';
 import type { FeedSlideItem } from '../src/storage/types';
 import { BottomNav } from '../src/ui/BottomNav';
 import { Icon } from '../src/ui/Icon';
+import { ToastBanner } from '../src/ui/ReaderSheets';
 import { ResponsiveShell } from '../src/ui/ResponsiveShell';
+import { exportMarkdownFile } from '../src/utils/exportMarkdown';
+import { formatSavedMarkdown, type MarkdownExportEntry } from '../src/utils/formatMarkdown';
 
 type SavedTab = 'bookmarks' | 'liked' | 'notes';
 
@@ -37,11 +41,83 @@ const TABS: readonly { id: SavedTab; label: string }[] = [
 export default function SavedScreen() {
   const router = useRouter();
   const { theme } = useUnistyles();
+  const { width } = useWindowDimensions();
+  const isWide = width >= 960;
+  const numCols = width >= 720 ? 2 : 1;
 
   const [tab, setTab] = useState<SavedTab>('bookmarks');
   const [query, setQuery] = useState('');
   const [rows, setRows] = useState<SavedRow[]>([]);
+  const [exportMsg, setExportMsg] = useState<string | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
   const savedRevision = useSelector(uiState$.savedRevision);
+
+  const handleExportMarkdown = useCallback(async () => {
+    setIsExporting(true);
+    try {
+      const [feedItems, bms, hls, notes] = await Promise.all([
+        scrollRepository.listAllFeedSlides(),
+        scrollRepository.listBookmarks(),
+        scrollRepository.listHighlights(),
+        scrollRepository.listNotes(),
+      ]);
+      const slideMap = new Map<string, FeedSlideItem>(
+        feedItems.map((i) => [i.slide.id, i]),
+      );
+      const merged = new Map<
+        string,
+        {
+          docTitle: string;
+          sourcePageIndex: number;
+          slideIndex: number;
+          heading: string;
+          quote?: string;
+          note?: string;
+          tags: ('Saved' | 'Liked' | 'Note')[];
+        }
+      >();
+      const ensure = (
+        slideId: string,
+        slideIndex: number,
+        sourcePageIndex: number,
+      ) => {
+        let entry = merged.get(slideId);
+        if (!entry) {
+          const item = slideMap.get(slideId);
+          entry = {
+            docTitle: item?.docTitle ?? 'Document',
+            sourcePageIndex,
+            slideIndex,
+            heading: item?.slide.heading ?? `Slide ${slideIndex + 1}`,
+            quote: item?.slide.takeaway ?? item?.slide.summary ?? item?.slide.body,
+            tags: [],
+          };
+          merged.set(slideId, entry);
+        }
+        return entry;
+      };
+      for (const bm of bms) {
+        ensure(bm.slideId, bm.slideIndex, bm.sourcePageIndex).tags.push('Saved');
+      }
+      for (const hl of hls) {
+        ensure(hl.slideId, hl.slideIndex, hl.sourcePageIndex).tags.push('Liked');
+      }
+      for (const n of notes) {
+        const entry = ensure(n.slideId, n.slideIndex, n.sourcePageIndex);
+        entry.note = n.body;
+        entry.tags.push('Note');
+      }
+
+      const entries: MarkdownExportEntry[] = Array.from(merged.values());
+      const today = new Date().toISOString().slice(0, 10);
+      const md = formatSavedMarkdown(entries, today);
+      const status = await exportMarkdownFile(md, `scroll-notes-${today}.md`);
+      setExportMsg(status);
+      setTimeout(() => setExportMsg(null), 2000);
+    } finally {
+      setIsExporting(false);
+    }
+  }, []);
 
   const loadSaved = useCallback(async () => {
     const [feedItems, bms, hls, notes] = await Promise.all([
@@ -136,7 +212,11 @@ export default function SavedScreen() {
             params: { id: item.documentId, slide: String(item.slideIndex) },
           })
         }
-        style={styles.card}
+        style={({ hovered }) => [
+          styles.card,
+          numCols > 1 && styles.cardGrid,
+          hovered && styles.cardHover,
+        ]}
       >
         <View style={styles.cardMetaRow}>
           <Text style={styles.cardDoc} numberOfLines={1}>
@@ -156,18 +236,39 @@ export default function SavedScreen() {
         ) : null}
       </Pressable>
     ),
-    [router],
+    [numCols, router],
   );
 
   return (
-    <ResponsiveShell maxWidth={420}>
-      <View style={styles.header}>
-        <Text style={styles.subLabel}>Distilled Deck</Text>
-        <Text style={styles.title}>Saved</Text>
+    <ResponsiveShell activeNav="saved" variant="workspace">
+      <View style={[styles.header, isWide && styles.headerWide]}>
+        <View>
+          <Text style={styles.subLabel}>Distilled deck</Text>
+          <Text style={styles.title}>Saved</Text>
+        </View>
+        <Pressable
+          onPress={() => void handleExportMarkdown()}
+          disabled={isExporting}
+          style={({ hovered }) => [
+            styles.exportBtn,
+            hovered && styles.exportBtnHover,
+          ]}
+          accessibilityLabel="Export saved highlights and notes as Markdown"
+        >
+          <Text style={styles.exportBtnText}>
+            {isExporting ? 'Exporting' : 'Export .md'}
+          </Text>
+        </Pressable>
       </View>
 
-      <View style={styles.controls}>
-        <View style={styles.tabRow}>
+      <View
+        style={[
+          styles.controls,
+          isWide && styles.controlsWide,
+          numCols > 1 && styles.controlsRow,
+        ]}
+      >
+        <View style={[styles.tabRow, numCols > 1 && styles.tabRowWide]}>
           {TABS.map((t) => {
             const active = tab === t.id;
             return (
@@ -184,7 +285,7 @@ export default function SavedScreen() {
           })}
         </View>
 
-        <View style={styles.searchRow}>
+        <View style={[styles.searchRow, numCols > 1 && styles.searchRowWide]}>
           <Icon name="search" size={16} color={theme.colors.textSecondary} />
           <TextInput
             value={query}
@@ -202,6 +303,13 @@ export default function SavedScreen() {
       </View>
 
       <FlatList
+        key={`saved-cols-${numCols}`}
+        numColumns={numCols}
+        columnWrapperStyle={
+          numCols > 1
+            ? [styles.gridRow, isWide && styles.gridRowWide]
+            : undefined
+        }
         data={filtered}
         keyExtractor={(item) => item.id}
         renderItem={renderRow}
@@ -223,9 +331,13 @@ export default function SavedScreen() {
             </Text>
           </View>
         }
-        contentContainerStyle={styles.listContent}
+        contentContainerStyle={[
+          styles.listContent,
+          numCols === 1 && styles.listSingleCol,
+        ]}
       />
 
+      <ToastBanner message={exportMsg} />
       <BottomNav active="saved" />
     </ResponsiveShell>
   );
@@ -233,49 +345,89 @@ export default function SavedScreen() {
 
 const styles = StyleSheet.create((theme) => ({
   header: {
-    paddingHorizontal: theme.spacing.page,
-    paddingTop: 14,
-    paddingBottom: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 16,
     borderBottomWidth: 1,
     borderBottomColor: theme.colors.outlineVariant,
+  },
+  headerWide: {
+    paddingHorizontal: 32,
+  },
+  exportBtn: {
+    borderWidth: 1,
+    borderColor: theme.colors.outlineVariant,
+    backgroundColor: theme.colors.surface,
+    borderRadius: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  exportBtnHover: {
+    backgroundColor: theme.colors.surfaceVariant,
+    borderColor: theme.colors.outline,
+  },
+  exportBtnText: {
+    fontFamily: theme.fonts.body,
+    color: theme.colors.text,
+    fontSize: 13,
+    fontWeight: '500',
   },
   subLabel: {
     fontFamily: theme.fonts.body,
     fontSize: 12,
+    lineHeight: 16,
     color: theme.colors.textSecondary,
-    fontWeight: '500',
+    fontWeight: '400',
   },
   title: {
     fontFamily: theme.fonts.display,
     color: theme.colors.text,
-    fontSize: 30,
-    lineHeight: 34,
+    fontSize: 32,
+    lineHeight: 36,
     fontWeight: '400',
   },
   controls: {
-    padding: theme.spacing.page,
+    padding: 16,
     gap: 12,
+  },
+  controlsWide: {
+    paddingHorizontal: 32,
+    paddingTop: 24,
+    paddingBottom: 16,
+  },
+  controlsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 16,
   },
   tabRow: {
     flexDirection: 'row',
-    gap: 8,
+    gap: 4,
+    padding: 4,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: theme.colors.outlineVariant,
+    backgroundColor: theme.colors.surfaceVariant,
+  },
+  tabRowWide: {
+    width: 300,
   },
   tabChip: {
     flex: 1,
-    borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surface,
-    borderRadius: theme.radius.full,
-    paddingVertical: 8,
+    borderRadius: 6,
+    paddingVertical: 6,
     alignItems: 'center',
   },
   tabChipActive: {
     backgroundColor: theme.colors.primary,
-    borderColor: theme.colors.primary,
   },
   tabText: {
     fontFamily: theme.fonts.body,
-    color: theme.colors.text,
+    color: theme.colors.textSecondary,
     fontSize: 13,
     fontWeight: '500',
   },
@@ -289,9 +441,13 @@ const styles = StyleSheet.create((theme) => ({
     borderWidth: 1,
     borderColor: theme.colors.outlineVariant,
     backgroundColor: theme.colors.surface,
-    borderRadius: theme.radius.full,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    height: 40,
+  },
+  searchRowWide: {
+    flex: 1,
+    maxWidth: 420,
   },
   searchInput: {
     flex: 1,
@@ -301,17 +457,36 @@ const styles = StyleSheet.create((theme) => ({
     padding: 0,
   },
   listContent: {
-    paddingBottom: 24,
+    paddingBottom: 32,
+  },
+  listSingleCol: {
+    paddingHorizontal: 16,
+    gap: 12,
+  },
+  gridRow: {
+    paddingHorizontal: 16,
+    gap: 12,
+    marginBottom: 12,
+  },
+  gridRowWide: {
+    paddingHorizontal: 32,
+    gap: 16,
+    marginBottom: 16,
   },
   card: {
-    marginHorizontal: theme.spacing.page,
-    marginBottom: 10,
-    padding: 16,
-    borderRadius: theme.radius.lg,
+    padding: 20,
+    borderRadius: 16,
     borderWidth: 1,
     borderColor: theme.colors.outlineVariant,
     backgroundColor: theme.colors.surface,
-    gap: 6,
+    gap: 8,
+  },
+  cardGrid: {
+    flex: 1,
+  },
+  cardHover: {
+    borderColor: theme.colors.outline,
+    backgroundColor: theme.colors.surfaceVariant,
   },
   cardMetaRow: {
     flexDirection: 'row',

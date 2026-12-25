@@ -221,23 +221,60 @@ export const Icon = memo(function Icon({
       );
 
     case 'note':
+      return (
+        <View
+          style={{
+            width: s * 0.72,
+            height: s * 0.72,
+            borderWidth: stroke,
+            borderColor: color,
+            borderRadius: 3,
+            paddingHorizontal: 3,
+            justifyContent: 'center',
+            gap: 2.5,
+            backgroundColor: filled ? color : 'transparent',
+          }}
+        >
+          {!filled ? (
+            <>
+              <View style={{ height: stroke, backgroundColor: color, width: '100%', borderRadius: 1 }} />
+              <View style={{ height: stroke, backgroundColor: color, width: '65%', borderRadius: 1 }} />
+            </>
+          ) : null}
+        </View>
+      );
+
     case 'pdf':
       return (
         <View
           style={{
-            width: s * 0.68,
+            width: s * 0.66,
             height: s * 0.82,
             borderWidth: stroke,
             borderColor: color,
             borderRadius: 2,
+            borderTopRightRadius: 6,
             paddingHorizontal: 3,
+            paddingTop: 3,
             justifyContent: 'center',
-            gap: 2.5,
+            gap: 2,
           }}
         >
-          <View style={{ height: stroke, backgroundColor: color, width: '100%' }} />
-          <View style={{ height: stroke, backgroundColor: color, width: '100%' }} />
-          <View style={{ height: stroke, backgroundColor: color, width: filled ? '100%' : '58%' }} />
+          <View
+            style={{
+              position: 'absolute',
+              top: -stroke,
+              right: -stroke,
+              width: s * 0.24,
+              height: s * 0.24,
+              borderLeftWidth: stroke,
+              borderBottomWidth: stroke,
+              borderColor: color,
+            }}
+          />
+          <View style={{ height: stroke, backgroundColor: color, width: '72%', borderRadius: 1 }} />
+          <View style={{ height: stroke, backgroundColor: color, width: '100%', borderRadius: 1 }} />
+          <View style={{ height: stroke, backgroundColor: color, width: '84%', borderRadius: 1 }} />
         </View>
       );
 
@@ -433,17 +470,29 @@ export const Icon = memo(function Icon({
         <View style={{ width: s, height: s, alignItems: 'center', justifyContent: 'center' }}>
           <View
             style={{
-              width: s * 0.48,
-              height: s * 0.48,
+              width: s * 0.42,
+              height: s * 0.42,
               borderRadius: s,
               borderWidth: stroke,
               borderColor: color,
             }}
           />
-          <View style={{ position: 'absolute', top: 1, width: stroke, height: 2.5, backgroundColor: color }} />
-          <View style={{ position: 'absolute', bottom: 1, width: stroke, height: 2.5, backgroundColor: color }} />
-          <View style={{ position: 'absolute', left: 1, height: stroke, width: 2.5, backgroundColor: color }} />
-          <View style={{ position: 'absolute', right: 1, height: stroke, width: 2.5, backgroundColor: color }} />
+          {[0, 45, 90, 135].map((deg) => (
+            <View
+              key={deg}
+              style={{
+                position: 'absolute',
+                width: s * 0.86,
+                height: stroke,
+                transform: [{ rotate: `${deg}deg` }],
+                flexDirection: 'row',
+                justifyContent: 'space-between',
+              }}
+            >
+              <View style={{ width: 2, height: stroke, backgroundColor: color, borderRadius: 1 }} />
+              <View style={{ width: 2, height: stroke, backgroundColor: color, borderRadius: 1 }} />
+            </View>
+          ))}
         </View>
       );
 

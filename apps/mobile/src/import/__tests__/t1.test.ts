@@ -4,6 +4,7 @@ import {
   PDF_SECURITY_LIMITS,
   SlideSchema,
 } from '@scroll/contracts';
+import { reflowPagesToSlides } from '@scroll/reel-core';
 import { buildSampleDeck, buildSampleLibrary } from '../../content/sampleDeck';
 import {
   createEmptyStats,
@@ -128,5 +129,43 @@ describe('PDF import guards, storage helpers, sample library, and stats logic', 
   it('sanitizes blank or weird filenames safely', () => {
     expect(sanitizeFileName('///')).toBe('document.pdf');
     expect(formatDocumentTitle('___.pdf')).toBe('Untitled PDF');
+  });
+
+  it('produces SlideSchema-compatible output from @scroll/reel-core reflowPagesToSlides', () => {
+    const slides = reflowPagesToSlides(
+      [
+        {
+          pageIndex: 0,
+          width: 600,
+          height: 800,
+          imageUris: ['data:image/png;base64,abc', 'file:///cache/fig1.jpg'],
+          blocks: [
+            {
+              text: 'Chapter 1: Very Long Chapter Heading That Exercises The Contract Max Length Cap Safely',
+              x: 40,
+              y: 60,
+              width: 520,
+              height: 28,
+              fontSize: 20,
+              isBold: true,
+            },
+            {
+              text: 'Clean reflowed copy keeps readers focused on one clear idea per vertical swipe.',
+              x: 40,
+              y: 120,
+              width: 520,
+              height: 40,
+              fontSize: 12,
+            },
+          ],
+        },
+      ],
+      { documentId: 'doc_reflow_compat' },
+    );
+    expect(slides.length).toBeGreaterThan(0);
+    for (const slide of slides) {
+      const parsed = SlideSchema.safeParse(slide);
+      expect(parsed.success).toBe(true);
+    }
   });
 });

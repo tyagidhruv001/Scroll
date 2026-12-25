@@ -80,7 +80,7 @@ export default function ReaderScreen() {
   );
 
   return (
-    <ResponsiveShell maxWidth={420}>
+    <ResponsiveShell activeNav="reels" variant="stage">
       {loading ? (
         <View style={styles.centered}>
           <Text style={styles.status}>Loading…</Text>

@@ -5,21 +5,28 @@ import {
   Pressable,
   Text,
   View,
+  useWindowDimensions,
   type LayoutChangeEvent,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from 'react-native';
+import { useRouter } from 'expo-router';
 import { useSelector } from '@legendapp/state/react';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import type { ReaderThemeMode, SlideNote } from '@scroll/contracts';
+import type { SearchResultItem } from '../search/searchSlides';
 import { uiState$ } from '../state/uiState';
 import { scrollRepository } from '../storage/repository';
 import type { FeedSlideItem } from '../storage/types';
 import { applyReaderThemeMode } from '../unistyles';
 import { shareQuoteText } from '../utils/shareQuote';
 import { Icon } from './Icon';
+import { Keycap } from './Keycap';
+import { OriginalPdfPageModal } from './OriginalPdfPageModal';
 import { JumpSheet, NoteSheet, ToastBanner } from './ReaderSheets';
 import { ReelCard } from './ReelCard';
+import { SearchSheet } from './SearchSheet';
+import { syncWebThemeSurface } from './webTheme';
 
 interface ReelFeedProps {
   items: readonly FeedSlideItem[];
@@ -50,7 +57,11 @@ export function ReelFeed({
   onAddPdf,
   onSlideSettled,
 }: ReelFeedProps) {
+  const router = useRouter();
   const { theme } = useUnistyles();
+  const { width } = useWindowDimensions();
+  const isWideHeader = width >= 720;
+  const isDesktop = width >= 960;
 
   const [viewportHeight, setViewportHeight] = useState(0);
   const [activeIndex, setActiveIndex] = useState(
@@ -63,6 +74,9 @@ export function ReelFeed({
   );
   const [noteOpen, setNoteOpen] = useState(false);
   const [jumpOpen, setJumpOpen] = useState(false);
+  const [pdfOpen, setPdfOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [allLibraryItems, setAllLibraryItems] = useState<FeedSlideItem[] | null>(null);
 
   const contentMode = useSelector(uiState$.contentMode);
   const fontScale = useSelector(uiState$.fontScale);
@@ -75,6 +89,7 @@ export function ReelFeed({
 
   const listRef = useRef<FlatList<FeedSlideItem>>(null);
   const activeIndexRef = useRef(activeIndex);
+  const didInitialWebScrollRef = useRef(false);
   const seenSlideIdsRef = useRef<Set<string>>(new Set());
   const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -101,6 +116,17 @@ export function ReelFeed({
   useEffect(() => {
     void refreshAnnotations();
   }, [refreshAnnotations, savedRevision]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    let cancelled = false;
+    void scrollRepository.listAllFeedSlides().then((all) => {
+      if (!cancelled) setAllLibraryItems(all);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [searchOpen]);
 
   useEffect(() => {
     return () => {
@@ -236,6 +262,7 @@ export function ReelFeed({
     const next: ReaderThemeMode = themeMode === 'dark' ? 'light' : 'dark';
     uiState$.themeMode.set(next);
     applyReaderThemeMode(next);
+    syncWebThemeSurface(next);
     const prefs = await scrollRepository.getPrefs();
     await scrollRepository.savePrefs({ ...prefs, themeMode: next });
   }, [themeMode]);
@@ -249,14 +276,24 @@ export function ReelFeed({
         if (event.key === 'Escape') setNoteOpen(false);
         return;
       }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setSearchOpen(true);
+        return;
+      }
       if (event.key === 'Escape') {
         setNoteOpen(false);
         setJumpOpen(false);
+        setPdfOpen(false);
+        setSearchOpen(false);
         return;
       }
-      if (noteOpen || jumpOpen) return;
+      if (noteOpen || jumpOpen || pdfOpen || searchOpen) return;
       const key = event.key.toLowerCase();
-      if (event.key === 'ArrowDown' || key === 'j' || event.key === ' ') {
+      if (event.key === '/') {
+        event.preventDefault();
+        setSearchOpen(true);
+      } else if (event.key === 'ArrowDown' || key === 'j' || event.key === ' ') {
         event.preventDefault();
         handleStep(1);
       } else if (event.key === 'ArrowUp' || key === 'k') {
@@ -269,6 +306,9 @@ export function ReelFeed({
       } else if (key === 'n' && currentItem) {
         event.preventDefault();
         setNoteOpen(true);
+      } else if (key === 'o' && currentItem) {
+        event.preventDefault();
+        setPdfOpen(true);
       } else if (key === 'p') {
         setJumpOpen(true);
       }
@@ -283,6 +323,8 @@ export function ReelFeed({
     items.length,
     jumpOpen,
     noteOpen,
+    pdfOpen,
+    searchOpen,
   ]);
 
   const handleViewportLayout = useCallback((event: LayoutChangeEvent) => {
@@ -339,6 +381,7 @@ export function ReelFeed({
         onToggleLike={() => void handleToggleLike(item)}
         onToggleBookmark={() => void handleToggleBookmark(item)}
         onOpenNote={() => setNoteOpen(true)}
+        onOpenPdf={() => setPdfOpen(true)}
         onOpenJump={() => setJumpOpen(true)}
         onShare={() => void handleShare(item)}
       />
@@ -362,14 +405,91 @@ export function ReelFeed({
   const safeInitial =
     initialIndex > 0 && initialIndex < items.length ? initialIndex : undefined;
 
+  // On Web, react-native-web's VirtualizedList can leave blank black frames when
+  // combining `initialScrollIndex > 0` with small `windowSize`. Scroll deterministically
+  // once `viewportHeight` is measured instead.
+  useEffect(() => {
+    if (Platform.OS !== 'web' || didInitialWebScrollRef.current) return;
+    if (viewportHeight <= 0 || safeInitial === undefined) return;
+    didInitialWebScrollRef.current = true;
+    requestAnimationFrame(() => {
+      listRef.current?.scrollToOffset({
+        offset: safeInitial * viewportHeight,
+        animated: false,
+      });
+    });
+  }, [safeInitial, viewportHeight]);
+
+  const listExtraData = useMemo(
+    () => ({
+      viewportHeight,
+      contentMode,
+      fontScale,
+      density,
+      showRightRail,
+      themeMode,
+      likedIds,
+      bookmarkedIds,
+      notesBySlideId,
+    }),
+    [
+      bookmarkedIds,
+      contentMode,
+      density,
+      fontScale,
+      likedIds,
+      notesBySlideId,
+      showRightRail,
+      themeMode,
+      viewportHeight,
+    ],
+  );
+
+  const notesTextBySlideId = useMemo(() => {
+    const out = new Map<string, string>();
+    notesBySlideId.forEach((note, slideId) => {
+      out.set(slideId, note.body);
+    });
+    return out;
+  }, [notesBySlideId]);
+
+  const handleSelectSearchResult = useCallback(
+    (result: SearchResultItem) => {
+      const localIdx = items.findIndex((i) => i.slide.id === result.slideId);
+      if (localIdx >= 0) {
+        handleJump(localIdx);
+        return;
+      }
+      router.push({
+        pathname: '/reader/[id]',
+        params: { id: result.documentId, slide: String(result.slideIndex) },
+      });
+    },
+    [handleJump, items, router],
+  );
+
+  const webInitialNum = Math.min(items.length, Math.max(20, (safeInitial ?? 0) + 6));
+
   return (
     <View style={styles.container}>
-      {/* Top App Header */}
-      <View style={styles.header}>
-        <View style={styles.headerTop}>
+      {/* Top App Header (single row on wide viewports, compact 2-row on phones) */}
+      <View
+        style={[
+          styles.header,
+          isWideHeader && styles.headerWide,
+        ]}
+      >
+        <View style={isWideHeader ? styles.headerTopWide : styles.headerTop}>
           <View style={styles.titleCluster}>
             {onBack ? (
-              <Pressable onPress={onBack} style={styles.circleIconBtn} hitSlop={6}>
+              <Pressable
+                onPress={onBack}
+                style={({ hovered }) => [
+                  styles.circleIconBtn,
+                  hovered && styles.circleIconBtnHover,
+                ]}
+                hitSlop={6}
+              >
                 <Icon name="back" size={16} color={theme.colors.text} />
               </Pressable>
             ) : (
@@ -385,32 +505,50 @@ export function ReelFeed({
             </View>
           </View>
 
-          <View style={styles.headerRightBtns}>
-            <Pressable
-              onPress={() => void handleToggleTheme()}
-              style={styles.circleIconBtn}
-              accessibilityLabel="Toggle light or dark theme"
-            >
-              <Icon
-                name={isDarkActive ? 'sun' : 'moon'}
-                size={16}
-                color={theme.colors.text}
-              />
-            </Pressable>
-            {onAddPdf ? (
+          {!isWideHeader ? (
+            <View style={styles.headerRightBtns}>
               <Pressable
-                onPress={onAddPdf}
-                style={styles.circleIconBtn}
-                accessibilityLabel="Upload new PDF"
+                onPress={() => setSearchOpen(true)}
+                style={({ hovered }) => [
+                  styles.circleIconBtn,
+                  hovered && styles.circleIconBtnHover,
+                ]}
+                accessibilityLabel="Search slides and notes"
               >
-                <Icon name="plus" size={18} color={theme.colors.text} />
+                <Icon name="search" size={16} color={theme.colors.text} />
               </Pressable>
-            ) : null}
-          </View>
+              <Pressable
+                onPress={() => void handleToggleTheme()}
+                style={({ hovered }) => [
+                  styles.circleIconBtn,
+                  hovered && styles.circleIconBtnHover,
+                ]}
+                accessibilityLabel="Toggle light or dark theme"
+              >
+                <Icon
+                  name={isDarkActive ? 'sun' : 'moon'}
+                  size={16}
+                  color={theme.colors.text}
+                />
+              </Pressable>
+              {onAddPdf ? (
+                <Pressable
+                  onPress={onAddPdf}
+                  style={({ hovered }) => [
+                    styles.circleIconBtn,
+                    hovered && styles.circleIconBtnHover,
+                  ]}
+                  accessibilityLabel="Upload new PDF"
+                >
+                  <Icon name="plus" size={16} color={theme.colors.text} />
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
         </View>
 
-        {/* Key Points / Full Text filter chips + Slide Counter */}
-        <View style={styles.headerBottom}>
+        {/* Mode chips + counter (+ actions on wide screens) */}
+        <View style={isWideHeader ? styles.headerControlsWide : styles.headerBottom}>
           <View style={styles.chipRow}>
             <Pressable
               onPress={() => uiState$.contentMode.set('summary')}
@@ -425,7 +563,7 @@ export function ReelFeed({
                   contentMode === 'summary' && styles.chipTextSelected,
                 ]}
               >
-                Key Points
+                Key points
               </Text>
             </Pressable>
             <Pressable
@@ -441,7 +579,7 @@ export function ReelFeed({
                   contentMode === 'full' && styles.chipTextSelected,
                 ]}
               >
-                Full Text
+                Full text
               </Text>
             </Pressable>
           </View>
@@ -449,11 +587,54 @@ export function ReelFeed({
           <Pressable onPress={() => setJumpOpen(true)} hitSlop={6}>
             <Text style={styles.counter}>{counterText}</Text>
           </Pressable>
+
+          {isWideHeader ? (
+            <View style={styles.headerRightBtns}>
+              <Pressable
+                onPress={() => setSearchOpen(true)}
+                style={({ hovered }) => [
+                  styles.circleIconBtn,
+                  hovered && styles.circleIconBtnHover,
+                ]}
+                accessibilityLabel="Search slides and notes"
+              >
+                <Icon name="search" size={16} color={theme.colors.text} />
+              </Pressable>
+              {!isDesktop ? (
+                <Pressable
+                  onPress={() => void handleToggleTheme()}
+                  style={({ hovered }) => [
+                    styles.circleIconBtn,
+                    hovered && styles.circleIconBtnHover,
+                  ]}
+                  accessibilityLabel="Toggle light or dark theme"
+                >
+                  <Icon
+                    name={isDarkActive ? 'sun' : 'moon'}
+                    size={16}
+                    color={theme.colors.text}
+                  />
+                </Pressable>
+              ) : null}
+              {onAddPdf ? (
+                <Pressable
+                  onPress={onAddPdf}
+                  style={({ hovered }) => [
+                    styles.circleIconBtn,
+                    hovered && styles.circleIconBtnHover,
+                  ]}
+                  accessibilityLabel="Upload new PDF"
+                >
+                  <Icon name="plus" size={16} color={theme.colors.text} />
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
         </View>
       </View>
 
       {/* 6-Segment Progress Track */}
-      <View style={styles.progressWrap}>
+      <View style={[styles.progressWrap, isWideHeader && { paddingHorizontal: 24 }]}>
         {Array.from({ length: PROGRESS_SEGMENTS }).map((_, idx) => (
           <View
             key={idx}
@@ -470,7 +651,9 @@ export function ReelFeed({
         {viewportHeight > 0 && items.length > 0 ? (
           <FlatList
             ref={listRef}
+            style={{ height: viewportHeight }}
             data={items as FeedSlideItem[]}
+            extraData={listExtraData}
             keyExtractor={(item) => item.slide.id}
             renderItem={renderItem}
             pagingEnabled
@@ -484,11 +667,19 @@ export function ReelFeed({
               offset: viewportHeight * index,
               index,
             })}
-            initialScrollIndex={safeInitial}
-            initialNumToRender={2}
-            maxToRenderPerBatch={2}
-            windowSize={3}
+            initialScrollIndex={Platform.OS === 'web' ? undefined : safeInitial}
+            initialNumToRender={Platform.OS === 'web' ? webInitialNum : 2}
+            maxToRenderPerBatch={Platform.OS === 'web' ? 12 : 2}
+            windowSize={Platform.OS === 'web' ? 11 : 3}
             removeClippedSubviews={Platform.OS === 'android'}
+            onScrollToIndexFailed={({ index }) => {
+              requestAnimationFrame(() => {
+                listRef.current?.scrollToOffset({
+                  offset: index * viewportHeight,
+                  animated: false,
+                });
+              });
+            }}
             onMomentumScrollEnd={handleScrollEnd}
             onScroll={handleScroll}
             scrollEventThrottle={32}
@@ -498,37 +689,44 @@ export function ReelFeed({
 
       {/* Next Reel Swipe Peek Bar */}
       {items.length > 1 ? (
-        <View style={styles.peekOuter}>
+        <View style={[styles.peekOuter, isWideHeader && { paddingHorizontal: 24 }]}>
           <View style={styles.peekBar}>
-            <Pressable
-              onPress={() => handleStep(-1)}
-              style={[
-                styles.peekBtn,
-                activeIndex === 0 && styles.peekBtnDisabled,
-              ]}
-              disabled={activeIndex === 0}
-              accessibilityLabel="Previous slide"
-            >
-              <Icon name="up" size={14} color={theme.colors.text} />
-            </Pressable>
+            <View style={styles.peekSide}>
+              <Pressable
+                onPress={() => handleStep(-1)}
+                style={({ hovered }) => [
+                  styles.peekBtn,
+                  hovered && activeIndex > 0 && styles.circleIconBtnHover,
+                  activeIndex === 0 && styles.peekBtnDisabled,
+                ]}
+                disabled={activeIndex === 0}
+                accessibilityLabel="Previous slide"
+              >
+                <Icon name="up" size={14} color={theme.colors.text} />
+              </Pressable>
+              {isDesktop ? <Keycap>↑</Keycap> : null}
+            </View>
 
             <Text style={styles.peekText} numberOfLines={1}>
               {nextItem && activeIndex < items.length - 1
                 ? `Next: Slide ${String(activeIndex + 2).padStart(2, '0')} · ${nextItem.slide.heading ?? nextItem.docTitle}`
-                : 'End of deck · tap ↑ to review'}
+                : 'End of deck · use ↑ to review'}
             </Text>
 
-            <Pressable
-              onPress={() => handleStep(1)}
-              style={[
-                styles.peekBtnPrimary,
-                activeIndex >= items.length - 1 && styles.peekBtnDisabled,
-              ]}
-              disabled={activeIndex >= items.length - 1}
-              accessibilityLabel="Next slide"
-            >
-              <Icon name="down" size={14} color={theme.colors.onPrimary} />
-            </Pressable>
+            <View style={styles.peekSide}>
+              {isDesktop ? <Keycap>↓</Keycap> : null}
+              <Pressable
+                onPress={() => handleStep(1)}
+                style={[
+                  styles.peekBtnPrimary,
+                  activeIndex >= items.length - 1 && styles.peekBtnDisabled,
+                ]}
+                disabled={activeIndex >= items.length - 1}
+                accessibilityLabel="Next slide"
+              >
+                <Icon name="down" size={14} color={theme.colors.onPrimary} />
+              </Pressable>
+            </View>
           </View>
         </View>
       ) : null}
@@ -581,6 +779,28 @@ export function ReelFeed({
         onJump={handleJump}
         onClose={() => setJumpOpen(false)}
       />
+
+      {currentItem ? (
+        <OriginalPdfPageModal
+          visible={pdfOpen}
+          documentId={currentItem.slide.anchor.documentId}
+          docTitle={currentItem.docTitle}
+          initialPageIndex={currentItem.slide.anchor.sourcePageIndex}
+          pageCount={currentItem.docPageCount}
+          onOpenJump={() => setJumpOpen(true)}
+          onClose={() => setPdfOpen(false)}
+        />
+      ) : null}
+
+      <SearchSheet
+        visible={searchOpen}
+        items={allLibraryItems ?? items}
+        notesBySlideId={notesTextBySlideId}
+        scopeDocumentId={currentItem?.slide.anchor.documentId}
+        scopeDocTitle={currentItem?.docTitle}
+        onSelectResult={handleSelectSearchResult}
+        onClose={() => setSearchOpen(false)}
+      />
     </View>
   );
 }
@@ -591,13 +811,21 @@ const styles = StyleSheet.create((theme) => ({
     backgroundColor: theme.colors.canvas,
   },
   header: {
-    paddingHorizontal: theme.spacing.page,
+    paddingHorizontal: 16,
     paddingTop: 12,
-    paddingBottom: 10,
+    paddingBottom: 12,
     borderBottomWidth: 1,
     borderBottomColor: theme.colors.outlineVariant,
     backgroundColor: theme.colors.canvas,
-    gap: 10,
+    gap: 12,
+  },
+  headerWide: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 24,
+    paddingVertical: 12,
+    gap: 16,
   },
   headerTop: {
     flexDirection: 'row',
@@ -605,17 +833,28 @@ const styles = StyleSheet.create((theme) => ({
     justifyContent: 'space-between',
     gap: 8,
   },
+  headerTopWide: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  headerControlsWide: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
   titleCluster: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 12,
     minWidth: 0,
   },
   brandBadge: {
     width: 32,
     height: 32,
-    borderRadius: 16,
+    borderRadius: 8,
     backgroundColor: theme.colors.primary,
     alignItems: 'center',
     justifyContent: 'center',
@@ -626,9 +865,9 @@ const styles = StyleSheet.create((theme) => ({
   },
   subLabel: {
     fontFamily: theme.fonts.body,
-    fontSize: 11,
-    lineHeight: 14,
-    fontWeight: '500',
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '400',
     color: theme.colors.textSecondary,
   },
   activeTitle: {
@@ -653,6 +892,10 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  circleIconBtnHover: {
+    backgroundColor: theme.colors.surfaceVariant,
+    borderColor: theme.colors.outline,
+  },
   headerBottom: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -662,26 +905,27 @@ const styles = StyleSheet.create((theme) => ({
   chipRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-  },
-  chip: {
-    paddingHorizontal: 14,
-    paddingVertical: 5,
-    borderRadius: theme.radius.full,
+    gap: 4,
+    padding: 4,
+    borderRadius: 10,
     borderWidth: 1,
     borderColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surface,
+    backgroundColor: theme.colors.surfaceVariant,
+  },
+  chip: {
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderRadius: 6,
   },
   chipSelected: {
     backgroundColor: theme.colors.primary,
-    borderColor: theme.colors.primary,
   },
   chipText: {
     fontFamily: theme.fonts.body,
     fontSize: 12,
     lineHeight: 16,
     fontWeight: '500',
-    color: theme.colors.text,
+    color: theme.colors.textSecondary,
   },
   chipTextSelected: {
     color: theme.colors.onPrimary,
@@ -690,14 +934,13 @@ const styles = StyleSheet.create((theme) => ({
     fontFamily: theme.fonts.mono,
     fontSize: 12,
     lineHeight: 16,
-    letterSpacing: 0.3,
     fontWeight: '500',
     color: theme.colors.textSecondary,
     fontVariant: ['tabular-nums'],
   },
   progressWrap: {
     flexDirection: 'row',
-    paddingHorizontal: theme.spacing.page,
+    paddingHorizontal: 16,
     paddingTop: 8,
     paddingBottom: 4,
     gap: 4,
@@ -717,26 +960,31 @@ const styles = StyleSheet.create((theme) => ({
     minHeight: 280,
   },
   peekOuter: {
-    paddingHorizontal: theme.spacing.page,
+    paddingHorizontal: 16,
     paddingTop: 4,
-    paddingBottom: 10,
+    paddingBottom: 12,
     backgroundColor: theme.colors.canvas,
   },
   peekBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 12,
     paddingHorizontal: 12,
     paddingVertical: 8,
-    borderRadius: theme.radius.DEFAULT,
+    borderRadius: 12,
     borderWidth: 1,
     borderColor: theme.colors.outlineVariant,
     backgroundColor: theme.colors.surfaceVariant,
   },
+  peekSide: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
   peekBtn: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
     borderWidth: 1,
     borderColor: theme.colors.outlineVariant,
     backgroundColor: theme.colors.surface,
@@ -744,9 +992,9 @@ const styles = StyleSheet.create((theme) => ({
     justifyContent: 'center',
   },
   peekBtnPrimary: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
     backgroundColor: theme.colors.primary,
     alignItems: 'center',
     justifyContent: 'center',
