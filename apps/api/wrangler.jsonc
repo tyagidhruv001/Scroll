@@ -1,0 +1,9 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "scroll-api",
+  "main": "src/index.ts",
+  // >= 2026-08-04 enables nodejs_compat (node:crypto, AsyncLocalStorage) by default
+  // per Better Auth Cloudflare Workers docs.
+  "compatibility_date": "2026-12-20",
+  "compatibility_flags": ["nodejs_compat"]
+}

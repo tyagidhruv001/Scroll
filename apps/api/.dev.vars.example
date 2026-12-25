@@ -1,0 +1,5 @@
+# Copy to .dev.vars for local Wrangler dev (NEVER commit .dev.vars)
+# Stage 2 bindings (leave unset in T0):
+DATABASE_URL=
+BETTER_AUTH_SECRET=
+BETTER_AUTH_URL=http://127.0.0.1:8787

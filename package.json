@@ -1,0 +1,20 @@
+{
+  "name": "scroll-monorepo",
+  "private": true,
+  "version": "0.0.0",
+  "packageManager": "pnpm@10.33.4",
+  "engines": {
+    "node": ">=22.12.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "mobile": "pnpm --filter @scroll/mobile",
+    "api": "pnpm --filter @scroll/api"
+  },
+  "devDependencies": {
+    "typescript": "~6.0.3",
+    "vitest": "~5.1.2"
+  }
+}
