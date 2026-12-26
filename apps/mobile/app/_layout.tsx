@@ -5,6 +5,7 @@ import { useSelector } from '@legendapp/state/react';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { ensureStarterLibrary } from '../src/content/seedHelper';
+import { ensureWebPwa } from '../src/pwa/registerPwa';
 import { uiState$ } from '../src/state/uiState';
 import { scrollRepository } from '../src/storage/repository';
 import { ensureWebEditorialFonts } from '../src/ui/fonts';
@@ -19,6 +20,7 @@ export default function RootLayout() {
   }, [themeMode]);
 
   useEffect(() => {
+    ensureWebPwa();
     ensureWebEditorialFonts();
     syncWebThemeSurface(uiState$.themeMode.peek());
     let cancelled = false;

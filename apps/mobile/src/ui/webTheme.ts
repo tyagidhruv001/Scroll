@@ -77,4 +77,9 @@ export function syncWebThemeSurface(mode: ReaderThemeMode): void {
   root.style.setProperty('--scroll-muted', muted);
   document.body.style.backgroundColor = bg;
   document.body.style.color = fg;
+
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) {
+    themeMeta.setAttribute('content', bg);
+  }
 }
