@@ -66,4 +66,65 @@ describe('pdfjsAdapter', () => {
       expect(SlideSchema.safeParse(slide).success).toBe(true);
     }
   });
+
+  it('keeps paragraph gaps and bullet list items as separate blocks', () => {
+    const page = convertPdfJsTextContentToPage({
+      pageIndex: 0,
+      pageWidth: 600,
+      pageHeight: 800,
+      textContent: {
+        items: [
+          pdfItem('AI is transforming education.', 40, 700, 180, 12),
+          // 24pt baseline jump (12pt vertical gap) -> distinct paragraph
+          pdfItem('It is also changing healthcare.', 40, 676, 190, 12),
+          // Bullet right below prose must NOT merge into preceding paragraph
+          pdfItem('• Diagnostic imaging', 40, 658, 150, 12),
+          pdfItem('• Clinical triage', 40, 642, 130, 12),
+        ],
+      },
+    });
+
+    expect(page.blocks.map((b) => b.text)).toEqual([
+      'AI is transforming education.',
+      'It is also changing healthcare.',
+      '• Diagnostic imaging',
+      '• Clinical triage',
+    ]);
+  });
+
+  it('caps text items per page against glyph-flood PDFs', () => {
+    const manyItems = Array.from({ length: 50 }, (_, i) =>
+      pdfItem(`word${i}`, (i % 5) * 80, 700 - Math.floor(i / 5) * 16, 40, 12),
+    );
+    const page = convertPdfJsTextContentToPage({
+      pageIndex: 0,
+      pageWidth: 600,
+      pageHeight: 800,
+      textContent: { items: manyItems },
+      maxTextItems: 5,
+    });
+    const combined = page.blocks.map((b) => b.text).join(' ');
+    expect(combined).toContain('word0');
+    expect(combined).toContain('word4');
+    expect(combined).not.toContain('word5');
+  });
+
+  it('bridges dot-leader TOC labels with right-aligned page numbers on the same baseline', () => {
+    const page = convertPdfJsTextContentToPage({
+      pageIndex: 2,
+      pageWidth: 600,
+      pageHeight: 800,
+      textContent: {
+        items: [
+          pdfItem('Chapter 1 . . . . . . . . . .', 50, 680, 180, 12),
+          pdfItem('14', 520, 680, 18, 12),
+          pdfItem('Introduction', 50, 660, 80, 12),
+          pdfItem('iv', 520, 660, 16, 12),
+        ],
+      },
+    });
+    const combined = page.blocks.map((b) => b.text).join('\n');
+    expect(combined).toContain('Chapter 1 · 14');
+    expect(combined).toContain('Introduction · iv');
+  });
 });

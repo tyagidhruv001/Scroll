@@ -127,7 +127,13 @@ export default function SettingsScreen() {
     <ResponsiveShell activeNav="settings" variant="workspace">
       <View style={[styles.header, isWide && styles.headerWide]}>
         <Pressable
-          onPress={() => router.back()}
+          onPress={() => {
+            if (router.canGoBack()) {
+              router.back();
+            } else {
+              router.replace('/library');
+            }
+          }}
           style={styles.circleBtn}
           accessibilityLabel="Back"
         >

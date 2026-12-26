@@ -28,14 +28,23 @@ describe('@scroll/contracts', () => {
     expect(parsed.success).toBe(true);
   });
 
-  it('rejects base64 data URIs on slides', () => {
-    const parsed = SlideSchema.safeParse({
-      id: 'doc-1:1',
-      kind: 'image',
-      imageUri: 'data:image/jpeg;base64,/9j/4AAQ',
-      anchor: { documentId: 'doc-1', sourcePageIndex: 0, blockOffset: 1 },
-    });
-    expect(parsed.success).toBe(false);
+  it('rejects base64 data URIs, remote URLs, and unknown schemes on slides', () => {
+    for (const badUri of [
+      'data:image/jpeg;base64,/9j/4AAQ',
+      'https://evil.example/tracker.png',
+      'http://evil.example/img.jpg',
+      'javascript:alert(1)',
+      '//evil.example/img.png',
+      'blob:https://app.scroll/123',
+    ]) {
+      const parsed = SlideSchema.safeParse({
+        id: 'doc-1:1',
+        kind: 'image',
+        imageUri: badUri,
+        anchor: { documentId: 'doc-1', sourcePageIndex: 0, blockOffset: 1 },
+      });
+      expect(parsed.success).toBe(false);
+    }
   });
 
   it('validates DocumentMeta and rejects oversized files or bad sha256', () => {
@@ -124,16 +133,74 @@ describe('@scroll/contracts', () => {
     ).toBe(false);
   });
 
-  it('rejects binary fields inside outbox metadata payloads', () => {
-    const parsed = OutboxOpSchema.safeParse({
+  it('enforces strict per-entity metadata-only outbox payloads', () => {
+    const baseOp = {
       opId: '550e8400-e29b-41d4-a716-446655440000',
-      entityType: 'document_meta',
       entityId: 'doc-1',
-      opType: 'upsert',
+      opType: 'upsert' as const,
       clientUpdatedAt: '2026-12-23T10:00:00.000Z',
-      payload: { base64: 'AAAA' },
-    });
-    expect(parsed.success).toBe(false);
+    };
+
+    // Valid reading_progress metadata op passes
+    expect(
+      OutboxOpSchema.safeParse({
+        ...baseOp,
+        entityType: 'reading_progress',
+        payload: {
+          documentId: 'doc-1',
+          lastSlideIndex: 4,
+          lastSourcePageIndex: 2,
+          updatedAt: '2026-12-23T10:00:00.000Z',
+        },
+      }).success,
+    ).toBe(true);
+
+    // Rejects top-level binary fields
+    expect(
+      OutboxOpSchema.safeParse({
+        ...baseOp,
+        entityType: 'document_meta',
+        payload: { base64: 'AAAA' },
+      }).success,
+    ).toBe(false);
+
+    // Rejects nested binary payloads or unknown fields
+    expect(
+      OutboxOpSchema.safeParse({
+        ...baseOp,
+        entityType: 'reading_progress',
+        payload: {
+          documentId: 'doc-1',
+          lastSlideIndex: 4,
+          lastSourcePageIndex: 2,
+          updatedAt: '2026-12-23T10:00:00.000Z',
+          nested: { pdfBytes: 'AAAA' },
+        },
+      }).success,
+    ).toBe(false);
+
+    // Rejects local sourceUri inside document_meta outbox payload
+    expect(
+      OutboxOpSchema.safeParse({
+        ...baseOp,
+        entityType: 'document_meta',
+        payload: {
+          id: 'doc-1',
+          title: 'Notes',
+          fileName: 'notes.pdf',
+          sha256: 'a'.repeat(64),
+          byteSize: 1024,
+          pageCount: 2,
+          slideCount: 4,
+          status: 'ready',
+          lastSlideIndex: 0,
+          lastSourcePageIndex: 0,
+          sourceUri: 'file:///docs/secret.pdf',
+          createdAt: '2026-12-23T10:00:00.000Z',
+          updatedAt: '2026-12-23T10:00:00.000Z',
+        },
+      }).success,
+    ).toBe(false);
   });
 
   it('validates the API health response contract', () => {

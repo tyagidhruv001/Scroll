@@ -7,7 +7,7 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import { Link, useFocusEffect, useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { useSelector } from '@legendapp/state/react';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import type { DocumentMeta, ReaderThemeMode, ReadingStats } from '@scroll/contracts';
@@ -125,13 +125,14 @@ export default function LibraryScreen() {
   }, [allFeedSlides, notesTextMap, query]);
 
   const handleToggleTheme = useCallback(async () => {
-    const next: ReaderThemeMode = themeMode === 'dark' ? 'light' : 'dark';
+    const current = uiState$.themeMode.peek();
+    const next: ReaderThemeMode = current === 'dark' ? 'light' : 'dark';
     uiState$.themeMode.set(next);
     applyReaderThemeMode(next);
     syncWebThemeSurface(next);
     const prefs = await scrollRepository.getPrefs();
     await scrollRepository.savePrefs({ ...prefs, themeMode: next });
-  }, [themeMode]);
+  }, []);
 
   const handleLoadStarter = useCallback(async () => {
     const decks = buildSampleLibrary();
@@ -152,8 +153,8 @@ export default function LibraryScreen() {
     async (doc: DocumentMeta) => {
       setRetryingId(doc.id);
       try {
-        const bytes = await getPdfBlob(doc.id);
-        if (!bytes) {
+        const blob = await getPdfBlob(doc.id);
+        if (!blob) {
           router.push('/convert');
           return;
         }
@@ -168,7 +169,7 @@ export default function LibraryScreen() {
 
         const extracted = await extractPdfToSlides({
           documentId: doc.id,
-          bytes,
+          file: blob,
         });
         if (!extracted.ok) {
           await scrollRepository.upsertDocument({
@@ -188,6 +189,17 @@ export default function LibraryScreen() {
             updatedAt: new Date().toISOString(),
           });
         }
+        uiState$.libraryRevision.set((prev) => prev + 1);
+      } catch (err: unknown) {
+        const reason = err instanceof Error ? err.message : 'Retry failed.';
+        await scrollRepository
+          .upsertDocument({
+            ...doc,
+            status: 'error',
+            errorMessage: reason.slice(0, 500),
+            updatedAt: new Date().toISOString(),
+          })
+          .catch(() => undefined);
         uiState$.libraryRevision.set((prev) => prev + 1);
       } finally {
         setRetryingId(null);
@@ -406,11 +418,13 @@ export default function LibraryScreen() {
                 color={theme.colors.text}
               />
             </Pressable>
-            <Link href="/settings" asChild>
-              <Pressable style={styles.circleBtn} accessibilityLabel="Settings">
-                <Icon name="settings" size={16} color={theme.colors.text} />
-              </Pressable>
-            </Link>
+            <Pressable
+              onPress={() => router.push('/settings')}
+              style={styles.circleBtn}
+              accessibilityLabel="Settings"
+            >
+              <Icon name="settings" size={16} color={theme.colors.text} />
+            </Pressable>
           </View>
         ) : (
           <Pressable

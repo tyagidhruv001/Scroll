@@ -16,7 +16,7 @@ const TABS: readonly {
   icon: IconName;
   href: '/' | '/library' | '/convert' | '/saved';
 }[] = [
-  { id: 'reels', label: 'Reels', icon: 'reels', href: '/' },
+  { id: 'reels', label: 'Scroll', icon: 'reels', href: '/' },
   { id: 'library', label: 'Library', icon: 'library', href: '/library' },
   { id: 'convert', label: 'Convert', icon: 'convert', href: '/convert' },
   { id: 'saved', label: 'Saved', icon: 'saved', href: '/saved' },
@@ -69,15 +69,15 @@ const styles = StyleSheet.create((theme) => ({
     borderTopWidth: 1,
     borderTopColor: theme.colors.outlineVariant,
     backgroundColor: theme.colors.canvas,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    gap: 2,
   },
   tab: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 4,
+    gap: 2,
     paddingVertical: 4,
     borderRadius: 8,
   },
@@ -86,8 +86,8 @@ const styles = StyleSheet.create((theme) => ({
   },
   label: {
     fontFamily: theme.fonts.body,
-    fontSize: 12,
-    lineHeight: 16,
+    fontSize: 11,
+    lineHeight: 14,
     fontWeight: '500',
   },
   labelActive: {

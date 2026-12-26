@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
   Pressable,
@@ -50,7 +50,14 @@ export default function SavedScreen() {
   const [rows, setRows] = useState<SavedRow[]>([]);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const exportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const savedRevision = useSelector(uiState$.savedRevision);
+
+  useEffect(() => {
+    return () => {
+      if (exportTimerRef.current) clearTimeout(exportTimerRef.current);
+    };
+  }, []);
 
   const handleExportMarkdown = useCallback(async () => {
     setIsExporting(true);
@@ -89,7 +96,7 @@ export default function SavedScreen() {
             sourcePageIndex,
             slideIndex,
             heading: item?.slide.heading ?? `Slide ${slideIndex + 1}`,
-            quote: item?.slide.takeaway ?? item?.slide.summary ?? item?.slide.body,
+            quote: item?.slide.body ?? item?.slide.summary ?? item?.slide.takeaway,
             tags: [],
           };
           merged.set(slideId, entry);
@@ -113,7 +120,8 @@ export default function SavedScreen() {
       const md = formatSavedMarkdown(entries, today);
       const status = await exportMarkdownFile(md, `scroll-notes-${today}.md`);
       setExportMsg(status);
-      setTimeout(() => setExportMsg(null), 2000);
+      if (exportTimerRef.current) clearTimeout(exportTimerRef.current);
+      exportTimerRef.current = setTimeout(() => setExportMsg(null), 2000);
     } finally {
       setIsExporting(false);
     }
@@ -141,7 +149,7 @@ export default function SavedScreen() {
             sourcePageIndex: bm.sourcePageIndex,
             docTitle: item?.docTitle ?? 'Document',
             heading: item?.slide.heading ?? `Slide ${bm.slideIndex + 1}`,
-            snippet: item?.slide.takeaway ?? item?.slide.summary ?? item?.slide.body ?? '',
+            snippet: item?.slide.body ?? item?.slide.summary ?? item?.slide.takeaway ?? '',
           };
         }),
       );
@@ -159,7 +167,7 @@ export default function SavedScreen() {
             sourcePageIndex: hl.sourcePageIndex,
             docTitle: item?.docTitle ?? 'Document',
             heading: item?.slide.heading ?? `Slide ${hl.slideIndex + 1}`,
-            snippet: item?.slide.takeaway ?? item?.slide.summary ?? item?.slide.body ?? '',
+            snippet: item?.slide.body ?? item?.slide.summary ?? item?.slide.takeaway ?? '',
           };
         }),
       );
@@ -327,7 +335,7 @@ export default function SavedScreen() {
                 ? 'Double-tap any slide or press Save on the right rail.'
                 : tab === 'liked'
                   ? 'Tap the Heart button on insightful slides to collect them.'
-                  : 'Tap Note on the right rail to capture a takeaway.'}
+                  : 'Tap Note on the right rail to capture a note.'}
             </Text>
           </View>
         }

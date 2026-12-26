@@ -1,15 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildContentBlocks,
   cleanText,
   computeMedianFontSize,
+  createStreamingReflow,
   detectRepeatedHeadersFooters,
   hasPdfMagicBytes,
   isChapterHeading,
   isHeadingBlock,
   normalizeHeaderFooterKey,
+  normalizeUnicodeHyphens,
   reflowPagesToSlides,
   repairHyphenation,
   sortBlocksByReadingOrder,
+  splitIntoSentences,
+  splitOversizedBlock,
+  toDisplayTitleCase,
 } from '../index';
 import type { RawPageInput, RawTextBlock } from '../index';
 
@@ -111,6 +117,17 @@ describe('@scroll/reel-core', () => {
       'first- and second-order effects',
     );
     expect(cleanText('hello\u0000\u00a0\u00a0world\r\n\r\n\r\nnext')).toBe('hello world\n\nnext');
+    expect(
+      normalizeUnicodeHyphens('twenty-\u2010six wrought-\u00adiron flat\u2010\u2010nosed'),
+    ).toBe('twenty-six wrought-iron flat-nosed');
+    expect(toDisplayTitleCase('THE KITE RUNNER')).toBe('The Kite Runner');
+    expect(toDisplayTitleCase('PART II: PDF OVERVIEW')).toBe('Part II: PDF Overview');
+    expect(splitIntoSentences('"Hello?" he said. "Wait." They left.')).toEqual([
+      '"Hello?"',
+      'he said.',
+      '"Wait."',
+      'They left.',
+    ]);
   });
 
   it('identifies chapter headings, section headings, and median font size', () => {
@@ -128,7 +145,7 @@ describe('@scroll/reel-core', () => {
     ).toBe(false);
   });
 
-  it('reflows pages into chunked slides with monotonic anchors, variants, summary, takeaway, and safe image URIs', () => {
+  it('reflows pages into chunked lossless slides with monotonic anchors, variants, and safe image URIs', () => {
     const longSentenceA =
       'Dense academic papers often pack two narrow columns side by side on letter sheets, forcing constant horizontal eye resets.';
     const longSentenceB =
@@ -144,6 +161,7 @@ describe('@scroll/reel-core', () => {
         imageUris: [
           'data:image/png;base64,iVBORw0KGgo=',
           'javascript:alert(1)',
+          'https://evil.example/tracker.png',
           'file:///cache/page0-fig1.jpg',
           'file:///cache/page0-fig2.jpg',
         ],
@@ -169,23 +187,27 @@ describe('@scroll/reel-core', () => {
     const slides = reflowPagesToSlides(pages, {
       documentId: 'doc_test',
       maxCharsPerSlide: 180,
-      maxSummaryChars: 120,
     });
 
-    expect(slides.length).toBeGreaterThanOrEqual(5);
+    expect(slides.length).toBeGreaterThanOrEqual(4);
     expect(slides[0]?.variant).toBe('chapter');
     expect(slides[0]?.label).toBe('01');
     expect(slides[0]?.chapterLabel?.startsWith('Ch. 01 · Why Vertical Reading')).toBe(true);
     expect(slides[0]?.chapterLabel?.includes('Chapter 1')).toBe(false);
     expect(slides[0]?.chapterLabel?.length).toBeLessThanOrEqual(80);
-    expect(slides.some((s) => s.variant === 'keypoint')).toBe(true);
     expect(slides.every((s) => !s.body.includes('Focus Journal'))).toBe(true);
-    expect(slides.every((s) => s.summary.length > 0 && s.takeaway.length > 0)).toBe(true);
+    expect(slides.every((s) => s.summary === undefined && s.takeaway === undefined)).toBe(true);
+
+    // Every original sentence must survive without loss.
+    const allText = slides.map((s) => `${s.heading ?? ''} ${s.body}`).join(' ');
+    expect(allText).toContain(longSentenceA);
+    expect(allText).toContain(longSentenceB);
+    expect(allText).toContain(longSentenceC);
+    expect(allText).toContain('Follow-up reading continues on the second page cleanly.');
 
     // Chunks must stay within the requested viewport character ceiling
     for (const s of slides) {
       expect(s.body.length).toBeLessThanOrEqual(180);
-      expect(s.summary.length).toBeLessThanOrEqual(121);
       if (s.imageUri) {
         expect(s.imageUri.startsWith('data:')).toBe(false);
         expect(s.imageUri.startsWith('javascript:')).toBe(false);
@@ -236,9 +258,157 @@ describe('@scroll/reel-core', () => {
           ],
         },
       ],
-      { documentId: 'doc_clamp', maxCharsPerSlide: 99_999, maxSummaryChars: 99_999 },
+      { documentId: 'doc_clamp', maxCharsPerSlide: 99_999 },
     );
     expect(clampedSlides).toHaveLength(1);
     expect(clampedSlides[0]?.body).toBe('Actual body copy that remains untouched.');
+  });
+
+  it('reflows page-by-page with createStreamingReflow, stitches cross-page sentences, and packs sparse pages', () => {
+    const stream = createStreamingReflow({ documentId: 'doc_stream' });
+    const p1 = stream.pushPage({
+      pageIndex: 0,
+      width: 600,
+      height: 800,
+      blocks: [
+        block('Focus Journal — 1', 40, 20, 520, 14, 10),
+        block('Chapter 1: Streaming Architecture', 40, 70, 520, 28, 20, true),
+        block('We took our first steps on the', 40, 150, 520, 24, 12),
+      ],
+    });
+    const p2 = stream.pushPage({
+      pageIndex: 1,
+      width: 600,
+      height: 800,
+      blocks: [
+        block('Focus Journal — 2', 40, 20, 520, 14, 10),
+        block('grass beside the pomegranate tree.', 40, 150, 520, 24, 12),
+      ],
+    });
+    const tail = stream.flush();
+    const emitted = [...p1, ...p2, ...tail];
+
+    expect(stream.slideCount).toBe(emitted.length);
+    // Both sparse pages pack efficiently into a single slide with stitched sentence!
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]?.chapterLabel).toBe('Ch. 01 · Streaming Architecture');
+    expect(emitted[0]?.body).toContain('We took our first steps on the grass beside the pomegranate tree.');
+    expect(emitted[0]?.body).not.toContain('Focus Journal — 2');
+    expect(emitted[0]?.anchor.sourcePageIndex).toBe(0);
+  });
+
+  it('packs sparse intro pages, title pages, and dot-leader TOC/index entries without losing content', () => {
+    const pages: RawPageInput[] = [
+      {
+        pageIndex: 0,
+        width: 600,
+        height: 800,
+        blocks: [block('THE KITE RUNNER', 120, 220, 360, 36, 24, true)],
+      },
+      {
+        pageIndex: 1,
+        width: 600,
+        height: 800,
+        blocks: [block('For Haris and Farah', 140, 300, 300, 20, 12)],
+      },
+      {
+        pageIndex: 2,
+        width: 600,
+        height: 800,
+        blocks: [
+          block('Contents', 40, 80, 200, 24, 18, true),
+          block('Chapter 1 . . . . . . . . 1', 40, 140, 500, 18, 12),
+          block('Chapter 2 . . . . . . . . 14', 40, 162, 500, 18, 12),
+          block('Chapter 3 . . . . . . . . 29', 40, 184, 500, 18, 12),
+        ],
+      },
+      {
+        pageIndex: 3,
+        width: 600,
+        height: 800,
+        blocks: [
+          block('Index', 40, 80, 200, 24, 18, true),
+          block('Attention, 12, 45', 40, 140, 220, 18, 12),
+          block('23', 520, 140, 30, 18, 12),
+          block('Reading, 7, 19', 40, 162, 220, 18, 12),
+          block('41', 520, 162, 30, 18, 12),
+        ],
+      },
+    ];
+
+    // Confirm TOC/index layout guard does NOT treat right-side page numbers as a 2nd column
+    const sorted = sortBlocksByReadingOrder(pages[3]!.blocks, 600);
+    expect(sorted.map((b) => b.text)).toEqual([
+      'Index',
+      'Attention, 12, 45',
+      '23',
+      'Reading, 7, 19',
+      '41',
+    ]);
+
+    const slides = reflowPagesToSlides(pages, { documentId: 'doc_frontmatter' });
+    // Title + Dedication + Contents + Index all pack onto ONE compact slide!
+    expect(slides).toHaveLength(1);
+    expect(slides[0]?.heading).toBe('THE KITE RUNNER');
+    expect(slides[0]?.body).toContain('For Haris and Farah');
+    expect(slides[0]?.body).toContain('## Contents');
+    expect(slides[0]?.body).toContain('Chapter 1 · 1\nChapter 2 · 14\nChapter 3 · 29');
+    expect(slides[0]?.body).toContain('## Index');
+    expect(slides[0]?.body).toContain('Attention, 12, 45');
+    expect(slides[0]?.body).toContain('Reading, 7, 19');
+  });
+
+  it('preserves paragraph boundaries, lists, quotes, tables, and equations via ContentBlock IR', () => {
+    const rawBlocks: RawTextBlock[] = [
+      block('Artificial Intelligence', 40, 60, 520, 28, 20, true),
+      block('AI is transforming education.', 40, 120, 520, 20, 12),
+      block('It is also changing healthcare.', 40, 160, 520, 20, 12),
+      block('• Faster diagnostics', 40, 200, 520, 18, 12),
+      block('• Personalized learning', 40, 224, 520, 18, 12),
+      block('> "Good tools amplify clear thinking without adding noise."', 40, 260, 520, 20, 12),
+      block('Metric | Value\nRecall | 92%', 40, 300, 520, 32, 12),
+      block('E = mc²', 40, 350, 200, 20, 12),
+    ];
+
+    const ir = buildContentBlocks(rawBlocks, 12, true);
+    expect(ir.map((b) => b.type)).toEqual([
+      'heading',
+      'paragraph',
+      'paragraph',
+      'list',
+      'quote',
+      'table',
+      'equation',
+    ]);
+    const listBlock = ir[3];
+    expect(listBlock?.type === 'list' ? listBlock.items : []).toEqual([
+      'Faster diagnostics',
+      'Personalized learning',
+    ]);
+
+    const slides = reflowPagesToSlides(
+      [{ pageIndex: 0, width: 600, height: 800, blocks: rawBlocks }],
+      { documentId: 'doc_ir', maxCharsPerSlide: 600 },
+    );
+    expect(slides).toHaveLength(1);
+    expect(slides[0]?.heading).toBe('Artificial Intelligence');
+    expect(slides[0]?.body).toContain(
+      'AI is transforming education.\n\nIt is also changing healthcare.\n\n• Faster diagnostics\n• Personalized learning',
+    );
+    expect(slides[0]?.body).toContain('Metric | Value\nRecall | 92%');
+    expect(slides[0]?.body).toContain('E = mc²');
+
+    // Oversized list splits cleanly between bullet items (never mid-item)
+    const splitList = splitOversizedBlock(
+      {
+        type: 'list',
+        ordered: false,
+        blockIndex: 0,
+        items: ['Alpha item text here', 'Beta item text here', 'Gamma item text here'],
+      },
+      30,
+    );
+    expect(splitList.length).toBeGreaterThanOrEqual(2);
+    expect(splitList.every((b) => b.type === 'list')).toBe(true);
   });
 });

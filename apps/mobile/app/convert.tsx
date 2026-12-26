@@ -5,6 +5,7 @@ import { useSelector } from '@legendapp/state/react';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { PDF_SECURITY_LIMITS } from '@scroll/contracts';
 import { importPdfFile, pickAndImportPdf, type ImportPdfResult } from '../src/import/importPdf';
+import { WEB_PDF_BUDGET } from '../src/pdf/webMemoryBudget';
 import { uiState$ } from '../src/state/uiState';
 import { BottomNav } from '../src/ui/BottomNav';
 import { Icon } from '../src/ui/Icon';
@@ -45,7 +46,11 @@ export default function ConvertScreen() {
   const runImport = useCallback(
     async (
       runner: (
-        onProgress: (p: { currentPage: number; totalPages: number }) => void,
+        onProgress: (p: {
+          currentPage: number;
+          totalPages: number;
+          phase?: 'hashing' | 'converting';
+        }) => void,
         signal: AbortSignal,
       ) => Promise<ImportPdfResult>,
     ) => {
@@ -59,7 +64,9 @@ export default function ConvertScreen() {
           uiState$.importProgress.set(progress);
         }, controller.signal);
         if (result.status === 'canceled') {
-          showToast('Conversion canceled');
+          if (controller.signal.aborted) {
+            showToast('Conversion canceled');
+          }
           return;
         }
         if (result.status === 'error') {
@@ -67,8 +74,10 @@ export default function ConvertScreen() {
           return;
         }
         uiState$.libraryRevision.set((prev) => prev + 1);
-        if (result.truncated) {
-          showToast('Converted first 200 pages (safety cap)');
+        if (result.note) {
+          showToast(result.note);
+        } else if (result.truncated) {
+          showToast(`Converted within browser memory budget (${WEB_PDF_BUDGET.maxPages} pages / ${WEB_PDF_BUDGET.maxSlides} slides)`);
         }
         router.push(`/reader/${result.document.id}`);
       } catch (err: unknown) {
@@ -126,7 +135,7 @@ export default function ConvertScreen() {
                   <Icon name="convert" size={24} color={theme.colors.onPrimary} />
                 </View>
                 <Text style={styles.dropTitle}>
-                  {dragActive ? 'Drop PDF to convert' : 'Turn any PDF into vertical reels'}
+                  {dragActive ? 'Drop PDF to convert' : 'Turn any PDF into vertical scrolls'}
                 </Text>
                 <Text style={styles.dropBody}>
                   Files are validated and hashed directly on your device. Nothing is uploaded to a
@@ -140,8 +149,10 @@ export default function ConvertScreen() {
                     </View>
                     <Text style={styles.progressLabel}>
                       {importProgress
-                        ? `Converting page ${importProgress.currentPage} / ${importProgress.totalPages} (${progressPct}%)`
-                        : 'Verifying %PDF- header and SHA-256'}
+                        ? importProgress.phase === 'hashing'
+                          ? `Hashing chunk ${importProgress.currentPage} / ${importProgress.totalPages} MB (${progressPct}%)`
+                          : `Converting page ${importProgress.currentPage} / ${importProgress.totalPages} (${progressPct}%)`
+                        : 'Verifying %PDF- header'}
                     </Text>
                     <Pressable onPress={handleCancel} style={styles.cancelBtn}>
                       <Text style={styles.cancelBtnText}>Cancel</Text>
@@ -179,7 +190,15 @@ export default function ConvertScreen() {
             <CheckRow title="Magic header" detail="%PDF- signature verified first" />
             <CheckRow
               title="File size cap"
-              detail={`${Math.round(PDF_SECURITY_LIMITS.maxPdfBytes / (1024 * 1024))} MB maximum`}
+              detail={
+                Platform.OS === 'web'
+                  ? `${Math.round(WEB_PDF_BUDGET.maxPdfBytes / (1024 * 1024))} MB browser limit (25 MB page-viewer cache)`
+                  : `${Math.round(PDF_SECURITY_LIMITS.maxPdfBytes / (1024 * 1024))} MB maximum`
+              }
+            />
+            <CheckRow
+              title="Memory budget"
+              detail={`1 MB stream hash · 64 KB range load · ${WEB_PDF_BUDGET.maxPages} pages / ${Math.round(WEB_PDF_BUDGET.maxExtractedChars / 1_000_000)}M chars`}
             />
             <CheckRow
               title="Bitmap cap"

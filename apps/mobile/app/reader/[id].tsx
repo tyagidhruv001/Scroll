@@ -97,11 +97,18 @@ export default function ReaderScreen() {
         </View>
       ) : (
         <ReelFeed
+          key={`${doc.id}-${initialIndex}`}
           items={items}
           initialIndex={initialIndex}
           activeTitle={doc.title}
           activeSubtitle="Reading PDF"
-          onBack={() => router.back()}
+          onBack={() => {
+            if (router.canGoBack()) {
+              router.back();
+            } else {
+              router.replace('/library');
+            }
+          }}
           onAddPdf={() => router.push('/convert')}
           onSlideSettled={handleSettled}
         />

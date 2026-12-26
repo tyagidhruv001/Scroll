@@ -3,6 +3,7 @@ import type { Slide } from '@scroll/contracts';
 export interface ExtractPdfProgress {
   currentPage: number;
   totalPages: number;
+  phase?: 'hashing' | 'converting';
 }
 
 export type ExtractPdfResult =
@@ -10,6 +11,7 @@ export type ExtractPdfResult =
       ok: true;
       pageCount: number;
       truncated: boolean;
+      truncationReason?: string;
       slides: Slide[];
     }
   | {
@@ -20,9 +22,11 @@ export type ExtractPdfResult =
 
 export interface ExtractPdfOptions {
   documentId: string;
-  bytes: ArrayBuffer;
+  file: Blob;
   onProgress?: (progress: ExtractPdfProgress) => void;
   maxPages?: number;
+  maxExtractedChars?: number;
+  maxSlides?: number;
   signal?: AbortSignal;
 }
 

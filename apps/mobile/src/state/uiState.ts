@@ -5,7 +5,29 @@ import {
   type ReaderThemeMode,
 } from '@scroll/contracts';
 
-export type ReelContentMode = 'summary' | 'full';
+export interface ActiveReaderChapter {
+  label: string;
+  slideIndex: number;
+  pageNumber: number;
+}
+
+export interface ActiveReaderContext {
+  docTitle: string;
+  slideIndex: number;
+  slideCount: number;
+  pageNumber: number;
+  pageCount: number;
+  currentNote: string | null;
+  currentLiked: boolean;
+  currentSaved: boolean;
+  chapters: readonly ActiveReaderChapter[];
+}
+
+export interface PendingReaderAction {
+  kind: 'jump' | 'note' | 'chapters' | 'grid';
+  index?: number;
+  seq: number;
+}
 
 /**
  * Legend-State is locked to ephemeral UI state ONLY.
@@ -19,13 +41,18 @@ export const uiState$ = observable({
   doubleTapBookmark: DEFAULT_READER_PREFS.doubleTapBookmark,
   autoAdvanceSeconds: DEFAULT_READER_PREFS.autoAdvanceSeconds,
   dailyGoal: DEFAULT_READER_PREFS.dailyGoal,
-  contentMode: 'summary' as ReelContentMode,
   readerHudVisible: false,
   isImporting: false,
-  importProgress: null as { currentPage: number; totalPages: number } | null,
+  importProgress: null as {
+    currentPage: number;
+    totalPages: number;
+    phase?: 'hashing' | 'converting';
+  } | null,
   importError: null as string | null,
   toastMessage: null as string | null,
   libraryRevision: 0,
   savedRevision: 0,
   statsRevision: 0,
+  activeReader: null as ActiveReaderContext | null,
+  pendingReaderAction: null as PendingReaderAction | null,
 });

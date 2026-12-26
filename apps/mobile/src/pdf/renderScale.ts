@@ -28,3 +28,23 @@ export function clampPdfRenderScale(
 
   return Math.max(0.1, Math.min(desiredScale, maxWidthScale, maxHeightScale, maxAreaScale));
 }
+
+/**
+ * Explicitly enforces independent width, height, and total-pixel ceilings before
+ * allocating a canvas or native bitmap buffer (PDF.js `maxImageSize` checks area only).
+ */
+export function isValidBitmapDimensions(widthPx: number, heightPx: number): boolean {
+  if (
+    !Number.isFinite(widthPx) ||
+    !Number.isFinite(heightPx) ||
+    widthPx < 1 ||
+    heightPx < 1
+  ) {
+    return false;
+  }
+  return (
+    widthPx <= PDF_SECURITY_LIMITS.maxBitmapWidthPx &&
+    heightPx <= PDF_SECURITY_LIMITS.maxBitmapHeightPx &&
+    widthPx * heightPx <= PDF_SECURITY_LIMITS.maxBitmapPixels
+  );
+}

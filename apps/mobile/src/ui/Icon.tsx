@@ -160,30 +160,91 @@ export const Icon = memo(function Icon({
       );
 
     case 'heart':
-      // Crisp geometric heart built from rotated square + two top circles
+      // Crisp symmetric heart built from two circular lobes + rotated diamond base
       return (
         <View style={{ width: s, height: s, alignItems: 'center', justifyContent: 'center' }}>
-          {filled ? (
-            <View style={{ width: s * 0.72, height: s * 0.72, alignItems: 'center', justifyContent: 'center', marginTop: s * 0.08 }}>
-              <View style={{ position: 'absolute', width: s * 0.44, height: s * 0.44, backgroundColor: color, transform: [{ rotate: '45deg' }, { translateY: s * 0.06 }] }} />
-              <View style={{ position: 'absolute', left: s * 0.04, top: s * 0.06, width: s * 0.36, height: s * 0.36, borderRadius: s, backgroundColor: color }} />
-              <View style={{ position: 'absolute', right: s * 0.04, top: s * 0.06, width: s * 0.36, height: s * 0.36, borderRadius: s, backgroundColor: color }} />
-            </View>
-          ) : (
-            <View
-              style={{
-                width: s * 0.62,
-                height: s * 0.62,
-                borderWidth: stroke,
-                borderColor: color,
-                transform: [{ rotate: '45deg' }],
-                borderTopLeftRadius: s * 0.25,
-                borderTopRightRadius: 0,
-                borderBottomRightRadius: s * 0.25,
-                borderBottomLeftRadius: 0,
-              }}
-            />
-          )}
+          <View style={{ width: s * 0.78, height: s * 0.72, alignItems: 'center', justifyContent: 'center' }}>
+            {filled ? (
+              <>
+                <View
+                  style={{
+                    position: 'absolute',
+                    left: s * 0.04,
+                    top: s * 0.04,
+                    width: s * 0.38,
+                    height: s * 0.38,
+                    borderRadius: s,
+                    backgroundColor: color,
+                  }}
+                />
+                <View
+                  style={{
+                    position: 'absolute',
+                    right: s * 0.04,
+                    top: s * 0.04,
+                    width: s * 0.38,
+                    height: s * 0.38,
+                    borderRadius: s,
+                    backgroundColor: color,
+                  }}
+                />
+                <View
+                  style={{
+                    position: 'absolute',
+                    bottom: s * 0.06,
+                    width: s * 0.48,
+                    height: s * 0.48,
+                    backgroundColor: color,
+                    transform: [{ rotate: '45deg' }],
+                    borderBottomRightRadius: 2,
+                  }}
+                />
+              </>
+            ) : (
+              <View
+                style={{
+                  width: s * 0.56,
+                  height: s * 0.56,
+                  borderLeftWidth: stroke,
+                  borderBottomWidth: stroke,
+                  borderColor: color,
+                  transform: [{ rotate: '-45deg' }, { translateY: s * 0.04 }],
+                  borderBottomLeftRadius: 2,
+                }}
+              >
+                <View
+                  style={{
+                    position: 'absolute',
+                    top: -s * 0.29,
+                    left: -stroke,
+                    width: s * 0.56 + stroke,
+                    height: s * 0.34,
+                    borderTopWidth: stroke,
+                    borderLeftWidth: stroke,
+                    borderRightWidth: stroke,
+                    borderColor: color,
+                    borderTopLeftRadius: s,
+                    borderTopRightRadius: s,
+                  }}
+                />
+                <View
+                  style={{
+                    position: 'absolute',
+                    right: -s * 0.29,
+                    bottom: -stroke,
+                    width: s * 0.34,
+                    height: s * 0.56 + stroke,
+                    borderTopWidth: stroke,
+                    borderRightWidth: stroke,
+                    borderBottomWidth: stroke,
+                    borderColor: color,
+                    borderTopRightRadius: s,
+                    borderBottomRightRadius: s,
+                  }}
+                />
+              </View>
+            )}
+          </View>
         </View>
       );
 

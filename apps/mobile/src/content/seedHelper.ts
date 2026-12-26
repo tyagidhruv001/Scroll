@@ -2,8 +2,7 @@ import { buildSampleLibrary } from '../content/sampleDeck';
 import { scrollRepository } from '../storage/repository';
 
 /**
- * Seeds the 3 curated editorial sample decks once (and refreshes stale pre-v3
- * sample decks so Key Points / Full Text / Takeaway fields appear automatically).
+ * Seeds the 3 curated editorial sample decks once (and refreshes stale pre-v3 sample decks).
  */
 export async function ensureStarterLibrary(): Promise<void> {
   const prefs = await scrollRepository.getPrefs();

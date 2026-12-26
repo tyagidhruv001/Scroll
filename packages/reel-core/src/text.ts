@@ -2,12 +2,53 @@ import type { RawTextBlock } from './types';
 
 const CHAPTER_PATTERN = /^(chapter|part|section)\s+(\d+|[ivxlcdm]+)\b/i;
 const NUMBERED_SECTION_PATTERN = /^\d+(\.\d+){0,2}\s+[A-Z][^\n]{2,80}$/;
+const TOC_LEADER_LINE_PATTERN = /(?:\.\s*){3,}(?:\d{1,5}|[ivxlcdm]{1,6})\s*$/i;
+
+const SHORT_ACRONYMS = new Set(['AI', 'API', 'CPU', 'GPU', 'HTML', 'ID', 'II', 'III', 'IV', 'VI', 'VII', 'VIII', 'IX', 'PDF', 'RAM', 'SQL', 'TOC', 'UI', 'URL', 'UX', 'XML']);
+const SMALL_TITLE_WORDS = new Set(['a', 'an', 'and', 'as', 'at', 'by', 'for', 'from', 'in', 'of', 'on', 'or', 'the', 'to', 'via', 'with']);
 
 /**
- * Collapses control characters, non-breaking spaces, and repeated whitespace.
+ * Normalizes repeated/mixed PDF hyphen artifacts ("twenty-‐six", "wrought-\u00adiron")
+ * while keeping normal compound hyphens ("well-known", "flat-nosed") intact.
+ */
+export function normalizeUnicodeHyphens(input: string): string {
+  return input
+    .replace(/\u00ad/g, '')
+    .replace(/[\u2010\u2011]/g, '-')
+    .replace(/([A-Za-z])-{2,}([A-Za-z])/g, '$1-$2');
+}
+
+/**
+ * Converts ALL-CAPS PDF header labels (e.g. "THE KITE RUNNER") into readable
+ * title case while preserving normal mixed-case strings and common acronyms.
+ */
+export function toDisplayTitleCase(input: string): string {
+  const cleaned = cleanText(input);
+  const letters = cleaned.replace(/[^A-Za-z]/g, '');
+  if (letters.length < 4 || letters !== letters.toUpperCase()) {
+    return cleaned;
+  }
+  const words = cleaned.split(/\s+/);
+  return words
+    .map((word, idx) => {
+      const bare = word.replace(/[^A-Za-z]/g, '');
+      if (SHORT_ACRONYMS.has(bare)) {
+        return word;
+      }
+      const lower = word.toLowerCase();
+      if (idx > 0 && idx < words.length - 1 && SMALL_TITLE_WORDS.has(lower)) {
+        return lower;
+      }
+      return lower.replace(/[a-z]/, (ch) => ch.toUpperCase());
+    })
+    .join(' ');
+}
+
+/**
+ * Collapses control characters, soft/duplicate hyphens, non-breaking spaces, and repeated whitespace.
  */
 export function cleanText(input: string): string {
-  return input
+  return normalizeUnicodeHyphens(input)
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
     .replace(/\u00a0/g, ' ')
     .replace(/[ \t]+/g, ' ')
@@ -31,10 +72,10 @@ export function normalizeHeaderFooterKey(text: string): string {
 
 /**
  * Repairs PDF line-break hyphenations (e.g. "archi-\ntecture" -> "architecture")
- * while keeping normal intra-line hyphenated compounds ("well-known", "10-20").
+ * and duplicate Unicode hyphens while keeping normal compound hyphens ("well-known").
  */
 export function repairHyphenation(text: string): string {
-  return text
+  return normalizeUnicodeHyphens(text)
     .replace(/([a-z])-\s*\n\s*([a-z])/g, '$1$2')
     .replace(/\n+/g, ' ')
     .replace(/[ \t]+/g, ' ')
@@ -55,6 +96,9 @@ export function computeMedianFontSize(sizes: readonly number[]): number {
 
 export function isChapterHeading(text: string, fontSize: number, medianFontSize: number): boolean {
   const cleaned = cleanText(text);
+  if (TOC_LEADER_LINE_PATTERN.test(cleaned)) {
+    return false;
+  }
   if (CHAPTER_PATTERN.test(cleaned)) {
     return true;
   }
@@ -64,6 +108,9 @@ export function isChapterHeading(text: string, fontSize: number, medianFontSize:
 export function isHeadingBlock(block: RawTextBlock, medianFontSize: number): boolean {
   const text = cleanText(block.text);
   if (text.length === 0 || text.length > 140) {
+    return false;
+  }
+  if (TOC_LEADER_LINE_PATTERN.test(text)) {
     return false;
   }
   if (CHAPTER_PATTERN.test(text) || NUMBERED_SECTION_PATTERN.test(text)) {
@@ -87,7 +134,9 @@ export function splitIntoSentences(text: string): string[] {
   if (!cleaned) {
     return [];
   }
-  const parts = cleaned.match(/[^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$/g);
+  // Keep closing quotes/brackets attached to the sentence punctuation so dialogue
+  // like `"Hello?" Baba asked.` never detaches the closing quote onto the next sentence.
+  const parts = cleaned.match(/[^.!?]+[.!?]+["”’')\]}]*(?:\s+|$)|[^.!?]+$/g);
   return (parts ?? [cleaned]).map((s) => s.trim()).filter(Boolean);
 }
 
@@ -105,35 +154,24 @@ export function truncateAtWordBoundary(text: string, maxChars: number): string {
   return `${cut.trimEnd().replace(/[,;:\-]+$/, '')}…`;
 }
 
+const TERMINAL_PUNCTUATION = /[.!?…"”'’)\]]$/;
+const CONTINUATION_START = /^[a-z0-9,;:—–\-(]/;
+
 /**
- * Builds concise copy for the reader's "Key Points" mode.
+ * True when a paragraph ends mid-sentence (likely broken across a PDF page boundary).
  */
-export function summarizeForKeyPoints(body: string, maxChars = 220): string {
-  const sentences = splitIntoSentences(body);
-  if (sentences.length === 0) {
-    return '';
+export function isUnfinishedParagraphEnd(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.endsWith(':')) {
+    return false;
   }
-  let out = sentences[0]!;
-  if (out.length < maxChars * 0.55 && sentences[1]) {
-    const candidate = `${out} ${sentences[1]}`;
-    if (candidate.length <= maxChars) {
-      out = candidate;
-    }
-  }
-  return truncateAtWordBoundary(out, maxChars);
+  return !TERMINAL_PUNCTUATION.test(trimmed);
 }
 
 /**
- * Extracts the sharpest single declarative sentence for the KEY TAKEAWAY box.
+ * True when the opening of the next page's first paragraph continues the prior sentence.
  */
-export function extractTakeaway(body: string, heading?: string): string {
-  const sentences = splitIntoSentences(body);
-  const ideal = sentences.find((s) => s.length >= 36 && s.length <= 160);
-  if (ideal) {
-    return ideal;
-  }
-  if (sentences[0]) {
-    return truncateAtWordBoundary(sentences[0], 160);
-  }
-  return heading ? truncateAtWordBoundary(heading, 120) : '';
+export function isContinuationParagraphStart(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed.length > 0 && CONTINUATION_START.test(trimmed);
 }

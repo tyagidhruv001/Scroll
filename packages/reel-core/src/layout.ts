@@ -12,10 +12,26 @@ function isFullWidthBlock(block: RawTextBlock, pageWidth: number): boolean {
   return block.width >= pageWidth * 0.62;
 }
 
+const PAGE_REF_ONLY_PATTERN = /^(?:\d{1,5}|[ivxlcdm]{1,6}|p\.?\s*\d+)$/i;
+
+function isTwoColumnSplit(
+  leftCol: readonly RawTextBlock[],
+  rightCol: readonly RawTextBlock[],
+): boolean {
+  if (leftCol.length < 2 || rightCol.length < 2) {
+    return false;
+  }
+  // Avoid treating Table of Contents / Index pages (labels left, page numbers right) as 2-column prose.
+  const substantiveRight = rightCol.filter(
+    (b) => !PAGE_REF_ONLY_PATTERN.test(b.text.trim()),
+  );
+  return substantiveRight.length >= 2;
+}
+
 /**
  * Sorts extracted PDF text blocks into natural reading order.
  * Detects 2-column splits via the page center gutter while keeping full-width
- * banners/titles above columns and full-width footnotes below columns.
+ * banners/titles above columns, full-width footnotes below columns, and TOC rows paired.
  */
 export function sortBlocksByReadingOrder(
   blocks: readonly RawTextBlock[],
@@ -32,7 +48,7 @@ export function sortBlocksByReadingOrder(
   const leftSet = new Set(leftCol);
   const rightCol = narrow.filter((b) => !leftSet.has(b) && b.x >= pageWidth * 0.44);
 
-  const hasTwoColumns = leftCol.length >= 2 && rightCol.length >= 2;
+  const hasTwoColumns = isTwoColumnSplit(leftCol, rightCol);
 
   const yxSort = (a: RawTextBlock, b: RawTextBlock): number => {
     if (Math.abs(a.y - b.y) > Y_LINE_TOLERANCE) {

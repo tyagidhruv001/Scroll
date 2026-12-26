@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { PDF_SECURITY_LIMITS } from '@scroll/contracts';
-import { clampPdfRenderScale } from '../renderScale';
+import { clampPdfRenderScale, isValidBitmapDimensions } from '../renderScale';
 
 describe('clampPdfRenderScale', () => {
   it('keeps normal A4 scale when within safety caps', () => {
@@ -27,5 +27,13 @@ describe('clampPdfRenderScale', () => {
     expect(clampPdfRenderScale(0, 800, 1.5)).toBe(1);
     expect(clampPdfRenderScale(600, Number.NaN, 1.5)).toBe(1);
     expect(clampPdfRenderScale(600, 800, -2)).toBe(1);
+  });
+
+  it('independently rejects width/height exceeding 2048px even when total area fits', () => {
+    // 4096 * 100 = 409,600 px (< 4,194,304 area cap) but violates maxBitmapWidthPx = 2048
+    expect(isValidBitmapDimensions(4096, 100)).toBe(false);
+    expect(isValidBitmapDimensions(100, 4096)).toBe(false);
+    expect(isValidBitmapDimensions(2048, 2048)).toBe(true);
+    expect(isValidBitmapDimensions(0, 100)).toBe(false);
   });
 });

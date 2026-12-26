@@ -23,6 +23,68 @@ export interface RawPageInput {
 export type ReelSlideKind = 'text' | 'image' | 'mixed';
 export type ReelSlideVariant = 'standard' | 'chapter' | 'quote' | 'keypoint';
 
+export interface HeadingBlock {
+  type: 'heading';
+  text: string;
+  level: 1 | 2 | 3;
+  isChapter: boolean;
+  fontSize: number;
+  blockIndex: number;
+}
+
+export interface ParagraphBlock {
+  type: 'paragraph';
+  text: string;
+  blockIndex: number;
+}
+
+export interface ListBlock {
+  type: 'list';
+  ordered: boolean;
+  items: string[];
+  blockIndex: number;
+}
+
+export interface QuoteBlock {
+  type: 'quote';
+  text: string;
+  blockIndex: number;
+}
+
+export interface TableBlock {
+  type: 'table';
+  rows: string[];
+  blockIndex: number;
+}
+
+export interface ImageBlock {
+  type: 'image';
+  uri: string;
+  blockIndex: number;
+}
+
+export interface EquationBlock {
+  type: 'equation';
+  text: string;
+  blockIndex: number;
+}
+
+export interface TocBlock {
+  type: 'toc';
+  entries: string[];
+  blockIndex: number;
+}
+
+export type ContentBlock =
+  | HeadingBlock
+  | ParagraphBlock
+  | ListBlock
+  | QuoteBlock
+  | TableBlock
+  | TocBlock
+  | ImageBlock
+  | EquationBlock;
+
 export interface ReelSlideAnchor {
   documentId: string;
   sourcePageIndex: number;
@@ -36,9 +98,9 @@ export interface ReelSlideOutput {
   label?: string;
   chapterLabel?: string;
   heading?: string;
-  summary: string;
   body: string;
-  takeaway: string;
+  summary?: string;
+  takeaway?: string;
   imageUri?: string;
   anchor: ReelSlideAnchor;
 }
@@ -46,7 +108,6 @@ export interface ReelSlideOutput {
 export interface ReflowOptions {
   documentId: string;
   maxCharsPerSlide?: number;
-  maxSummaryChars?: number;
   stripHeadersFooters?: boolean;
   repairHyphenation?: boolean;
 }

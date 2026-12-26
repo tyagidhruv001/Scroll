@@ -1,10 +1,15 @@
+import { WEB_PDF_BUDGET } from './webMemoryBudget';
+
 const BLOB_DB_NAME = 'scroll-pdf-blobs';
 const BLOB_DB_VERSION = 1;
 const BLOB_STORE = 'pdf_blobs';
 
 interface PdfBlobRow {
   documentId: string;
-  bytes: ArrayBuffer;
+  /** Stored directly as Blob (no heap ArrayBuffer copy). */
+  blob?: Blob;
+  /** Legacy pre-memory-fix fallback for reading older entries. */
+  bytes?: ArrayBuffer;
   byteSize: number;
   savedAt: string;
 }
@@ -38,21 +43,25 @@ function txComplete(tx: IDBTransaction): Promise<void> {
 }
 
 /**
- * Local-only IndexedDB cache for uploaded PDF bytes on Web.
- * Separate DB (`scroll-pdf-blobs`) so `scroll-db` schema stays clean and untouched.
- * Never synced to backend or outbox. Returns `false` cleanly on quota failure.
+ * Local-only IndexedDB cache for uploaded PDF `Blob`s on Web.
+ * - Stores `Blob` directly (zero `ArrayBuffer` heap duplication).
+ * - Enforces `WEB_PDF_BUDGET.maxBlobCacheBytes` (25 MB) to protect mobile quotas.
+ * - Never synced to backend or outbox. Returns `false` cleanly on limit/quota failure.
  */
 export async function savePdfBlob(
   documentId: string,
-  bytes: ArrayBuffer,
+  blob: Blob,
 ): Promise<boolean> {
+  if (blob.size > WEB_PDF_BUDGET.maxBlobCacheBytes) {
+    return false;
+  }
   try {
     const db = await openBlobDb();
     const tx = db.transaction(BLOB_STORE, 'readwrite');
     const row: PdfBlobRow = {
       documentId,
-      bytes: bytes.slice(0),
-      byteSize: bytes.byteLength,
+      blob,
+      byteSize: blob.size,
       savedAt: new Date().toISOString(),
     };
     tx.objectStore(BLOB_STORE).put(row);
@@ -63,7 +72,7 @@ export async function savePdfBlob(
   }
 }
 
-export async function getPdfBlob(documentId: string): Promise<ArrayBuffer | null> {
+export async function getPdfBlob(documentId: string): Promise<Blob | null> {
   try {
     const db = await openBlobDb();
     const tx = db.transaction(BLOB_STORE, 'readonly');
@@ -72,7 +81,10 @@ export async function getPdfBlob(documentId: string): Promise<ArrayBuffer | null
       req.onsuccess = () => resolve(req.result as PdfBlobRow | undefined);
       req.onerror = () => reject(req.error ?? new Error('Failed to read cached PDF blob.'));
     });
-    return row ? row.bytes : null;
+    if (!row) return null;
+    if (row.blob) return row.blob;
+    if (row.bytes) return new Blob([row.bytes], { type: 'application/pdf' });
+    return null;
   } catch {
     return null;
   }

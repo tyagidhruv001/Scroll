@@ -1,3 +1,4 @@
+import { PDF_SECURITY_LIMITS } from '@scroll/contracts';
 import { HEADER_BAND_RATIO, FOOTER_BAND_RATIO, type RawPageInput, type RawTextBlock } from '@scroll/reel-core';
 
 /**
@@ -45,6 +46,11 @@ interface LineGroup {
 
 const BOLD_FONT_PATTERN = /(bold|black|semibold|demi|heavy|medi\b)/i;
 const STANDALONE_PAGE_NUMBER_PATTERN = /^(page\s+\d+(\s*(of|\/)\s*\d+)?|\d+\s*(of|\/)\s*\d+|\d{1,5})$/i;
+const LIST_LINE_START_PATTERN = /^(?:[•◦▪‣∙·\-*–—]\s+|\d+[.)]\s+|\([a-z0-9]+\)\s+)/i;
+
+function isListItemStart(text: string): boolean {
+  return LIST_LINE_START_PATTERN.test(text.trim());
+}
 
 function isTextItem(candidate: unknown): candidate is PdfJsTextItemLike {
   if (!candidate || typeof candidate !== 'object') {
@@ -121,17 +127,33 @@ export function convertPdfJsTextContentToPage(params: {
   pageWidth: number;
   pageHeight: number;
   textContent: PdfJsTextContentLike;
+  maxTextItems?: number;
+  maxPageChars?: number;
 }): RawPageInput {
-  const { pageIndex, pageWidth, pageHeight, textContent } = params;
+  const {
+    pageIndex,
+    pageWidth,
+    pageHeight,
+    textContent,
+    maxTextItems = PDF_SECURITY_LIMITS.maxTextItemsPerPage,
+    maxPageChars = 250_000,
+  } = params;
   const runs: PositionedRun[] = [];
+  const itemLimit = Math.min(textContent.items.length, Math.max(1, maxTextItems));
+  let inspectedChars = 0;
 
-  for (const rawItem of textContent.items) {
+  for (let idx = 0; idx < itemLimit; idx += 1) {
+    const rawItem = textContent.items[idx];
     if (!isTextItem(rawItem)) {
       continue;
     }
     const str = rawItem.str.replace(/\u00a0/g, ' ');
     if (str.trim().length === 0) {
       continue;
+    }
+    inspectedChars += str.length;
+    if (inspectedChars > maxPageChars) {
+      break;
     }
     const fontSize = resolveFontSize(rawItem);
     const height = Math.max(fontSize, Math.abs(rawItem.height) || fontSize);
@@ -179,11 +201,26 @@ export function convertPdfJsTextContentToPage(params: {
       Math.abs(run.fontSize - prev.fontSize) <= Math.max(1.5, prev.fontSize * 0.15) &&
       run.isBold === prev.isBold;
 
+    const isTocPageNumberBridge =
+      prev !== undefined &&
+      sameBaseline &&
+      gapPx > maxInlineGap &&
+      run.width < run.fontSize * 4.5 &&
+      /^(?:\d{1,5}|[ivxlcdm]{1,6})$/i.test(run.str.trim()) &&
+      prev.text.length <= 80 &&
+      (/(?:\.\s*){2,}$/.test(prev.text) ||
+        (pageWidth > 0 && prev.x < pageWidth * 0.35 && run.x > pageWidth * 0.65));
+
     if (prev && sameBaseline && sameStyle && gapPx >= -4 && gapPx <= maxInlineGap) {
       prev.text = joinRunsText(prev.text, run.str, gapPx, prev.fontSize);
       prev.right = Math.max(prev.right, run.x + run.width);
       prev.bottom = Math.max(prev.bottom, run.y + run.height);
       prev.fontSize = Math.max(prev.fontSize, run.fontSize);
+    } else if (prev && isTocPageNumberBridge) {
+      const cleanedLabel = prev.text.replace(/\s*(?:\.\s*){2,}$/, '').trim();
+      prev.text = `${cleanedLabel} · ${run.str.trim()}`;
+      prev.right = Math.max(prev.right, run.x + run.width);
+      prev.bottom = Math.max(prev.bottom, run.y + run.height);
     } else {
       lines.push({
         x: run.x,
@@ -206,23 +243,38 @@ export function convertPdfJsTextContentToPage(params: {
 
   // Step 2: Merge wrapped lines inside the same column & typography band into paragraph blocks.
   // Look back up to 8 recent blocks so interleaved 2- or 3-column lines still coalesce per column.
+  // Keep real paragraph breaks and list markers separated so downstream reflow preserves structure.
   const blocks: RawTextBlock[] = [];
   for (const line of meaningfulLines) {
+    const lineStartsList = isListItemStart(line.text);
     let matched: RawTextBlock | undefined;
-    const lookbackStart = Math.max(0, blocks.length - 8);
-    for (let i = blocks.length - 1; i >= lookbackStart; i -= 1) {
-      const candidate = blocks[i]!;
-      const vGap = line.y - (candidate.y + candidate.height);
-      const sameColumn =
-        Math.abs(line.x - candidate.x) <= Math.max(18, candidate.fontSize * 1.5);
-      const sameFontBand =
-        Math.abs(line.fontSize - candidate.fontSize) <= Math.max(1.2, candidate.fontSize * 0.12) &&
-        Boolean(candidate.isBold) === line.isBold;
-      const maxLineGap = Math.max(candidate.fontSize * 0.95, 10);
+    if (!lineStartsList) {
+      const lookbackStart = Math.max(0, blocks.length - 8);
+      for (let i = blocks.length - 1; i >= lookbackStart; i -= 1) {
+        const candidate = blocks[i]!;
+        const vGap = line.y - (candidate.y + candidate.height);
+        const sameColumn =
+          Math.abs(line.x - candidate.x) <= Math.max(12, candidate.fontSize * 1.1);
+        const sameFontBand =
+          Math.abs(line.fontSize - candidate.fontSize) <= Math.max(1.2, candidate.fontSize * 0.12) &&
+          Boolean(candidate.isBold) === line.isBold;
+        const maxLineGap = Math.max(candidate.fontSize * 0.55, 7);
+        const looksLikeParagraphBreak =
+          /[.!?]$/.test(candidate.text.trim()) &&
+          (vGap > candidate.fontSize * 0.42 || line.x - candidate.x > 8);
+        const candidateIsList = isListItemStart(candidate.text);
 
-      if (sameColumn && sameFontBand && vGap >= -4 && vGap <= maxLineGap) {
-        matched = candidate;
-        break;
+        if (
+          sameColumn &&
+          sameFontBand &&
+          !candidateIsList &&
+          !looksLikeParagraphBreak &&
+          vGap >= -4 &&
+          vGap <= maxLineGap
+        ) {
+          matched = candidate;
+          break;
+        }
       }
     }
 

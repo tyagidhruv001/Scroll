@@ -83,12 +83,12 @@ describe('PDF import guards, storage helpers, sample library, and stats logic', 
     expect(SlideSchema.safeParse(placeholderSlides[0]).success).toBe(true);
   });
 
-  it('produces 3 valid editorial starter decks with summary, takeaway, and chapters', () => {
+  it('produces 3 valid editorial starter decks with body copy and chapters', () => {
     const decks = buildSampleLibrary('2026-12-25T15:00:00.000Z');
     expect(decks).toHaveLength(3);
     const allSlides = decks.flatMap((d) => d.slides);
     expect(allSlides.some((s) => s.variant === 'chapter')).toBe(true);
-    expect(allSlides.every((s) => Boolean(s.summary && s.takeaway && s.chapterLabel))).toBe(true);
+    expect(allSlides.every((s) => Boolean(s.body && s.chapterLabel))).toBe(true);
     for (const { doc, slides } of decks) {
       expect(DocumentMetaSchema.safeParse(doc).success).toBe(true);
       for (const slide of slides) {

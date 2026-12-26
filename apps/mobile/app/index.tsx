@@ -15,6 +15,7 @@ export default function ReelsScreen() {
   const router = useRouter();
   const [items, setItems] = useState<FeedSlideItem[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [isSeeding, setIsSeeding] = useState(false);
 
   const libraryRevision = useSelector(uiState$.libraryRevision);
 
@@ -38,20 +39,26 @@ export default function ReelsScreen() {
   }, [libraryRevision, loadFeed]);
 
   const handleLoadStarter = useCallback(async () => {
-    const decks = buildSampleLibrary();
-    for (const { doc, slides } of decks) {
-      await scrollRepository.upsertDocument(doc);
-      await scrollRepository.replaceSlides(doc.id, slides);
+    if (isSeeding) return;
+    setIsSeeding(true);
+    try {
+      const decks = buildSampleLibrary();
+      for (const { doc, slides } of decks) {
+        await scrollRepository.upsertDocument(doc);
+        await scrollRepository.replaceSlides(doc.id, slides);
+      }
+      uiState$.libraryRevision.set((prev) => prev + 1);
+    } finally {
+      setIsSeeding(false);
     }
-    uiState$.libraryRevision.set((prev) => prev + 1);
-  }, []);
+  }, [isSeeding]);
 
   return (
     <ResponsiveShell activeNav="reels" variant="stage">
       <View style={styles.body}>
         {loaded && items.length === 0 ? (
           <View style={styles.empty}>
-            <Text style={styles.emptyTitle}>No PDF reels yet</Text>
+            <Text style={styles.emptyTitle}>No PDF scrolls yet</Text>
             <Text style={styles.emptyBody}>
               Convert a local PDF into vertical slides or load the three starter
               editorial decks.
@@ -65,9 +72,12 @@ export default function ReelsScreen() {
               </Pressable>
               <Pressable
                 onPress={() => void handleLoadStarter()}
+                disabled={isSeeding}
                 style={styles.secondaryBtn}
               >
-                <Text style={styles.secondaryBtnText}>Load starter decks</Text>
+                <Text style={styles.secondaryBtnText}>
+                  {isSeeding ? 'Loading…' : 'Load starter decks'}
+                </Text>
               </Pressable>
             </View>
           </View>

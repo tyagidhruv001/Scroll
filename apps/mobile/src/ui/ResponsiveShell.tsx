@@ -94,6 +94,8 @@ const styles = StyleSheet.create((theme) => ({
   mobileInner: {
     flex: 1,
     width: '100%',
+    minWidth: 0,
+    overflow: 'hidden',
     backgroundColor: theme.colors.canvas,
   },
   tabletStage: {

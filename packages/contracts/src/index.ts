@@ -9,8 +9,38 @@ export const PDF_SECURITY_LIMITS = {
   maxBitmapHeightPx: 2048,
   maxBitmapPixels: 4_194_304,
   renderTimeoutMs: 10_000,
+  totalProcessingTimeoutMs: 60_000,
   maxPdfBytes: 200 * 1024 * 1024,
+  maxWebPdfBytes: 50 * 1024 * 1024,
+  maxPages: 200,
+  maxTextItemsPerPage: 12_000,
+  maxExtractedChars: 2_000_000,
+  maxSlides: 1_200,
 } as const;
+
+const LOCAL_URI_PREFIXES = ['file://', 'content://', 'asset://'] as const;
+
+/**
+ * Explicit local-first URI policy: allows only local app-sandboxed schemes.
+ * Rejects `data:`, `javascript:`, `http://`, `https://`, `blob:`, `//`, and unknown schemes.
+ */
+export function isAllowedLocalUri(uri: string): boolean {
+  const trimmed = uri.trim();
+  if (!trimmed || trimmed.startsWith('//')) {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  return LOCAL_URI_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+export const LocalUriSchema = z
+  .string()
+  .min(1)
+  .max(2048)
+  .refine(
+    isAllowedLocalUri,
+    'Only local file URIs (file://, content://, asset://) are allowed',
+  );
 
 export const Sha256HexSchema = z
   .string()
@@ -40,19 +70,14 @@ export const SlideSchema = z.object({
   label: z.string().max(48).optional(),
   chapterLabel: z.string().max(80).optional(),
   heading: z.string().max(240).optional(),
-  /** Concise summary shown when reading in Key Points mode. */
+  /** @deprecated Legacy optional field retained only for existing stored rows. */
   summary: z.string().max(1000).optional(),
+  /** Full lossless restructured PDF content. */
   body: z.string().max(4000).optional(),
-  /** Distilled single-line takeaway rendered inside the quote callout box. */
+  /** @deprecated Legacy optional field retained only for existing stored rows. */
   takeaway: z.string().max(400).optional(),
-  /** Local file URI only (never base64 data URIs across the JS bridge). */
-  imageUri: z
-    .string()
-    .refine(
-      (uri) => !uri.startsWith('data:'),
-      'Base64 data URIs are disallowed; pass a local file URI',
-    )
-    .optional(),
+  /** Local file URI only (rejects data:, remote URLs, and unknown schemes). */
+  imageUri: LocalUriSchema.optional(),
   anchor: SlideAnchorSchema,
 });
 
@@ -75,13 +100,7 @@ export const DocumentMetaSchema = z.object({
   lastSlideIndex: z.number().int().nonnegative(),
   lastSourcePageIndex: z.number().int().nonnegative(),
   /** Local app-sandboxed URI on native (never uploaded to backend/outbox). */
-  sourceUri: z
-    .string()
-    .refine(
-      (uri) => !uri.startsWith('data:'),
-      'Base64 data URIs are disallowed; store a local file URI',
-    )
-    .optional(),
+  sourceUri: LocalUriSchema.optional(),
   errorMessage: z.string().max(500).optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
@@ -160,21 +179,90 @@ export const DEFAULT_READER_PREFS: ReaderPrefs = {
 };
 
 /**
- * Metadata-only outbox sync operation (Stage 2).
- * PDF binaries are strictly excluded from sync payloads and PostgreSQL.
+ * Strict metadata-only outbox sync payloads (Stage 2).
+ * Every schema uses `.strict()` so nested binary blobs, `sourceUri`, or unknown
+ * fields are rejected at the contract boundary.
  */
-export const OutboxOpSchema = z.object({
+const OutboxBaseSchema = z.object({
   opId: z.string().uuid(),
-  entityType: z.enum(['document_meta', 'reading_progress', 'bookmark', 'note']),
   entityId: z.string().min(1).max(160),
   opType: z.enum(['upsert', 'delete']),
   clientUpdatedAt: z.string().datetime(),
   tombstone: z.boolean().default(false),
-  payload: z.record(z.string(), z.unknown()).refine(
-    (value) => !('pdfBytes' in value) && !('blob' in value) && !('base64' in value),
-    'Binary payloads are forbidden in metadata outbox operations',
-  ),
 });
+
+export const OutboxDocumentMetaPayloadSchema = z
+  .object({
+    id: DocumentIdSchema,
+    title: z.string().min(1).max(240),
+    fileName: z.string().min(1).max(255),
+    sha256: Sha256HexSchema,
+    byteSize: z.number().int().nonnegative().max(PDF_SECURITY_LIMITS.maxPdfBytes),
+    pageCount: z.number().int().nonnegative(),
+    slideCount: z.number().int().nonnegative(),
+    status: DocumentStatusSchema,
+    lastSlideIndex: z.number().int().nonnegative(),
+    lastSourcePageIndex: z.number().int().nonnegative(),
+    errorMessage: z.string().max(500).optional(),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+    deletedAt: z.string().datetime().nullable().default(null),
+  })
+  .strict();
+
+export const OutboxReadingProgressPayloadSchema = z
+  .object({
+    documentId: DocumentIdSchema,
+    lastSlideIndex: z.number().int().nonnegative(),
+    lastSourcePageIndex: z.number().int().nonnegative(),
+    updatedAt: z.string().datetime(),
+  })
+  .strict();
+
+export const OutboxBookmarkPayloadSchema = z
+  .object({
+    id: z.string().min(1).max(180),
+    documentId: DocumentIdSchema,
+    slideId: SlideIdSchema,
+    slideIndex: z.number().int().nonnegative(),
+    sourcePageIndex: z.number().int().nonnegative(),
+    createdAt: z.string().datetime(),
+    deletedAt: z.string().datetime().nullable().default(null),
+  })
+  .strict();
+
+export const OutboxNotePayloadSchema = z
+  .object({
+    id: z.string().min(1).max(180),
+    documentId: DocumentIdSchema,
+    slideId: SlideIdSchema,
+    slideIndex: z.number().int().nonnegative(),
+    sourcePageIndex: z.number().int().nonnegative(),
+    body: z.string().trim().min(1).max(1000),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+    deletedAt: z.string().datetime().nullable().default(null),
+  })
+  .strict();
+
+export const OutboxOpSchema = z.discriminatedUnion('entityType', [
+  OutboxBaseSchema.extend({
+    entityType: z.literal('document_meta'),
+    payload: OutboxDocumentMetaPayloadSchema,
+  }).strict(),
+  OutboxBaseSchema.extend({
+    entityType: z.literal('reading_progress'),
+    payload: OutboxReadingProgressPayloadSchema,
+  }).strict(),
+  OutboxBaseSchema.extend({
+    entityType: z.literal('bookmark'),
+    payload: OutboxBookmarkPayloadSchema,
+  }).strict(),
+  OutboxBaseSchema.extend({
+    entityType: z.literal('note'),
+    payload: OutboxNotePayloadSchema,
+  }).strict(),
+]);
 
 export const HealthResponseSchema = z.object({
   ok: z.literal(true),

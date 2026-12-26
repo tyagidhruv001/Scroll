@@ -45,7 +45,7 @@ function tokenizeQuery(query: string): string[] {
 }
 
 function extractSnippet(source: string, firstTerm: string, radius = 56): string {
-  const clean = source.replace(/\s+/g, ' ').trim();
+  const clean = source.replace(/^(?:#{2,3}|>)\s+/gm, '').replace(/\s+/g, ' ').trim();
   if (!clean) {
     return '';
   }

@@ -11,7 +11,7 @@ import {
 export type ImportPdfResult =
   | { status: 'canceled' }
   | { status: 'error'; message: string }
-  | { status: 'imported'; document: DocumentMeta; truncated?: boolean };
+  | { status: 'imported'; document: DocumentMeta; truncated?: boolean; note?: string };
 
 /**
  * Native PDF import flow:

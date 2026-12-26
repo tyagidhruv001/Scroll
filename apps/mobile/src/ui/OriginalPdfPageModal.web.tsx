@@ -3,7 +3,7 @@ import { Modal, Pressable, Text, View } from 'react-native';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import { PDF_SECURITY_LIMITS } from '@scroll/contracts';
 import {
-  buildSafeDocumentOptions,
+  createRangeDocumentOptions,
   loadPdfJs,
   withTimeout,
   type PdfJsDocLike,
@@ -11,7 +11,7 @@ import {
   type PdfJsRenderTaskLike,
 } from '../pdf/loadPdfJs.web';
 import { getPdfBlob } from '../pdf/pdfBlobStore';
-import { clampPdfRenderScale } from '../pdf/renderScale';
+import { clampPdfRenderScale, isValidBitmapDimensions } from '../pdf/renderScale';
 import { Icon } from './Icon';
 import type { OriginalPdfPageModalProps } from './OriginalPdfPageModal';
 
@@ -48,6 +48,7 @@ export function OriginalPdfPageModal({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const docRef = useRef<PdfJsDocLike | null>(null);
   const taskRef = useRef<PdfJsLoadingTaskLike | null>(null);
+  const abortRangeRef = useRef<(() => void) | null>(null);
   const renderTaskRef = useRef<PdfJsRenderTaskLike | null>(null);
   const annotationDisableModeRef = useRef<number>(0);
 
@@ -71,9 +72,9 @@ export function OriginalPdfPageModal({
     setRenderError(null);
 
     const open = async () => {
-      const bytes = await getPdfBlob(documentId);
+      const blob = await getPdfBlob(documentId);
       if (cancelled) return;
-      if (!bytes) {
+      if (!blob) {
         setViewerState({ status: 'missing' });
         return;
       }
@@ -82,7 +83,9 @@ export function OriginalPdfPageModal({
       if (cancelled) return;
       annotationDisableModeRef.current = pdfjs.AnnotationMode?.DISABLE ?? 0;
 
-      const loadingTask = pdfjs.getDocument(buildSafeDocumentOptions(bytes));
+      const range = createRangeDocumentOptions(pdfjs, blob);
+      abortRangeRef.current = range.abortRange;
+      const loadingTask = pdfjs.getDocument(range.params);
       taskRef.current = loadingTask;
 
       const pdfDoc = await withTimeout(
@@ -91,6 +94,7 @@ export function OriginalPdfPageModal({
         'Opening PDF page',
       );
       if (cancelled) {
+        range.abortRange();
         await pdfDoc.cleanup?.().catch(() => undefined);
         await loadingTask.destroy().catch(() => undefined);
         return;
@@ -114,6 +118,8 @@ export function OriginalPdfPageModal({
       cancelled = true;
       renderTaskRef.current?.cancel();
       renderTaskRef.current = null;
+      abortRangeRef.current?.();
+      abortRangeRef.current = null;
       const d = docRef.current;
       const t = taskRef.current;
       docRef.current = null;
@@ -159,11 +165,19 @@ export function OriginalPdfPageModal({
           zoom * Math.min(window.devicePixelRatio || 1, 2),
         );
         const viewport = page.getViewport({ scale: safeScale });
+        const targetW = Math.floor(viewport.width);
+        const targetH = Math.floor(viewport.height);
+        if (!isValidBitmapDimensions(targetW, targetH)) {
+          throw new Error(
+            `Rendered page exceeds ${PDF_SECURITY_LIMITS.maxBitmapWidthPx}×${PDF_SECURITY_LIMITS.maxBitmapHeightPx}px safety limit.`,
+          );
+        }
+
         const cssScale = clampPdfRenderScale(baseViewport.width, baseViewport.height, zoom);
         const cssViewport = page.getViewport({ scale: cssScale });
 
-        canvas.width = Math.max(1, Math.floor(viewport.width));
-        canvas.height = Math.max(1, Math.floor(viewport.height));
+        canvas.width = targetW;
+        canvas.height = targetH;
         canvas.style.width = `${Math.round(cssViewport.width)}px`;
         canvas.style.height = `${Math.round(cssViewport.height)}px`;
 
