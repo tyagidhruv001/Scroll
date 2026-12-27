@@ -5,12 +5,12 @@ import { PDF_SECURITY_LIMITS } from '@scroll/contracts';
 import {
   createRangeDocumentOptions,
   loadPdfJs,
-  withTimeout,
   type PdfJsDocLike,
   type PdfJsLoadingTaskLike,
   type PdfJsRenderTaskLike,
 } from '../pdf/loadPdfJs.web';
-import { getPdfBlob } from '../pdf/pdfBlobStore';
+import { getPdfBlobDetailed } from '../pdf/pdfBlobStore.web';
+import { raceWithTeardown } from '../pdf/streamExtract';
 import { clampPdfRenderScale, isValidBitmapDimensions } from '../pdf/renderScale';
 import { Icon } from './Icon';
 import type { OriginalPdfPageModalProps } from './OriginalPdfPageModal';
@@ -50,6 +50,7 @@ export function OriginalPdfPageModal({
   const taskRef = useRef<PdfJsLoadingTaskLike | null>(null);
   const abortRangeRef = useRef<(() => void) | null>(null);
   const renderTaskRef = useRef<PdfJsRenderTaskLike | null>(null);
+  const renderPromiseRef = useRef<Promise<unknown>>(Promise.resolve());
   const annotationDisableModeRef = useRef<number>(0);
 
   // Sync page when modal opens for a slide.
@@ -71,10 +72,16 @@ export function OriginalPdfPageModal({
     setViewerState({ status: 'loading' });
     setRenderError(null);
 
+    const abortController = new AbortController();
+
     const open = async () => {
-      const blob = await getPdfBlob(documentId);
+      const blobRes = await getPdfBlobDetailed(documentId);
       if (cancelled) return;
-      if (!blob) {
+      if (!blobRes.ok) {
+        setViewerState({ status: 'error', message: blobRes.message });
+        return;
+      }
+      if (!blobRes.blob) {
         setViewerState({ status: 'missing' });
         return;
       }
@@ -83,20 +90,26 @@ export function OriginalPdfPageModal({
       if (cancelled) return;
       annotationDisableModeRef.current = pdfjs.AnnotationMode?.DISABLE ?? 0;
 
-      const range = createRangeDocumentOptions(pdfjs, blob);
+      const range = createRangeDocumentOptions(pdfjs, blobRes.blob);
       abortRangeRef.current = range.abortRange;
       const loadingTask = pdfjs.getDocument(range.params);
       taskRef.current = loadingTask;
 
-      const pdfDoc = await withTimeout(
+      const teardownOpen = () => {
+        range.abortRange();
+        void loadingTask.destroy().catch(() => undefined);
+      };
+
+      const pdfDoc = await raceWithTeardown(
         loadingTask.promise,
+        abortController.signal,
         PDF_SECURITY_LIMITS.renderTimeoutMs,
         'Opening PDF page',
+        teardownOpen,
       );
       if (cancelled) {
-        range.abortRange();
+        teardownOpen();
         await pdfDoc.cleanup?.().catch(() => undefined);
-        await loadingTask.destroy().catch(() => undefined);
         return;
       }
 
@@ -116,6 +129,7 @@ export function OriginalPdfPageModal({
 
     return () => {
       cancelled = true;
+      abortController.abort();
       renderTaskRef.current?.cancel();
       renderTaskRef.current = null;
       abortRangeRef.current?.();
@@ -130,6 +144,10 @@ export function OriginalPdfPageModal({
       if (t && typeof t.destroy === 'function') {
         void t.destroy().catch(() => undefined);
       }
+      if (canvasRef.current) {
+        canvasRef.current.width = 0;
+        canvasRef.current.height = 0;
+      }
     };
   }, [documentId, visible]);
 
@@ -143,18 +161,27 @@ export function OriginalPdfPageModal({
     setIsRendering(true);
     setRenderError(null);
 
+    const renderAbort = new AbortController();
+
     const draw = async () => {
       const pdfDoc = docRef.current;
       const canvas = canvasRef.current;
       if (!pdfDoc || !canvas) return;
 
-      renderTaskRef.current?.cancel();
-      renderTaskRef.current = null;
+      // Cancel and await previous render task so PDF.js never overlaps canvas draws.
+      const prevTask = renderTaskRef.current;
+      if (prevTask) {
+        prevTask.cancel();
+        await renderPromiseRef.current.catch(() => undefined);
+      }
+      if (cancelled) return;
 
-      const page = await withTimeout(
+      const page = await raceWithTeardown(
         pdfDoc.getPage(pageNumber),
+        renderAbort.signal,
         PDF_SECURITY_LIMITS.renderTimeoutMs,
         `Loading page ${pageNumber}`,
+        () => undefined,
       );
       try {
         if (cancelled) return;
@@ -187,13 +214,18 @@ export function OriginalPdfPageModal({
           annotationMode: annotationDisableModeRef.current,
         });
         renderTaskRef.current = renderTask;
+        const activePromise = renderTask.promise;
+        renderPromiseRef.current = activePromise;
 
-        await withTimeout(
-          renderTask.promise,
+        await raceWithTeardown(
+          activePromise,
+          renderAbort.signal,
           PDF_SECURITY_LIMITS.renderTimeoutMs,
           `Rendering page ${pageNumber}`,
+          () => renderTask.cancel(),
         );
       } finally {
+        renderTaskRef.current = null;
         page.cleanup?.();
       }
     };
@@ -202,7 +234,7 @@ export function OriginalPdfPageModal({
       .catch((err: unknown) => {
         if (cancelled) return;
         const name = err instanceof Error ? err.name : '';
-        if (name === 'RenderingCancelledException') return;
+        if (name === 'RenderingCancelledException' || name === 'StreamAbortError') return;
         setRenderError(err instanceof Error ? err.message : 'Failed to render PDF page.');
       })
       .finally(() => {
@@ -213,6 +245,7 @@ export function OriginalPdfPageModal({
 
     return () => {
       cancelled = true;
+      renderAbort.abort();
       renderTaskRef.current?.cancel();
     };
   }, [pageNumber, viewerState.status, visible, zoom]);
@@ -318,7 +351,7 @@ export function OriginalPdfPageModal({
               <View style={styles.emptyBox}>
                 <Text style={styles.emptyTitle}>No original PDF cached</Text>
                 <Text style={styles.stateText}>
-                  Starter decks and PDFs imported before W1 do not have local PDF bytes stored.
+                  Starter decks, PDFs over 25 MB, or cleared original caches do not have local PDF bytes stored.
                   Re-import the PDF on Convert to inspect original pages.
                 </Text>
                 <Pressable

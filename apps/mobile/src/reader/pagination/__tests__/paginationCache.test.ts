@@ -184,4 +184,37 @@ describe('paginationEngine caching & anchor preservation', () => {
 
     expect(resolveDisplayIndexByAnchor(displayItems, null, 99)).toBe(2);
   });
+
+  it('evicts by memory weight budget, tracks hit/miss/eviction stats, and rejects single oversized entry', () => {
+    const cache = new PaginationCache<string>(10, {
+      maxTotalBytes: 100,
+      weightFn: (v) => v.length,
+    });
+    cache.set('a', 'x'.repeat(60));
+    cache.set('b', 'y'.repeat(60)); // evicts 'a' due to byte budget even though maxEntries=10
+    expect(cache.get('a')).toBeUndefined();
+    expect(cache.get('b')).toBe('y'.repeat(60));
+
+    cache.set('too-big', 'z'.repeat(150));
+    expect(cache.get('too-big')).toBeUndefined();
+
+    const stats = cache.getStats();
+    expect(stats.entries).toBe(1);
+    expect(stats.totalBytes).toBe(60);
+    expect(stats.hits).toBe(1);
+    expect(stats.misses).toBe(2);
+    expect(stats.evictions).toBe(2);
+  });
+
+  it('invalidates computeDocumentVersion on equal-length text edits and DocumentRevision bumps', () => {
+    const a = [makeFeedItem('doc_eq', 0, 0, 0, 'abcdef')];
+    const b = [makeFeedItem('doc_eq', 0, 0, 0, 'abcdeg')]; // exact same length!
+    expect(computeDocumentVersion(a)).not.toBe(computeDocumentVersion(b));
+    expect(computeDocumentVersion(a, { contentRevision: 1 })).not.toBe(
+      computeDocumentVersion(a, { contentRevision: 2 }),
+    );
+    expect(computeDocumentVersion(a, { extractionVersion: 1 })).not.toBe(
+      computeDocumentVersion(a, { extractionVersion: 2 }),
+    );
+  });
 });

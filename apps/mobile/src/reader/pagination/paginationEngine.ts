@@ -2,14 +2,23 @@ import type { CardDensity } from '@scroll/contracts';
 import { repaginateSlidesForViewport } from '@scroll/reel-core';
 import type { FeedSlideItem } from '../../storage/types';
 import {
+  DEFAULT_PAGINATION_CACHE_MAX_BYTES,
+  DEFAULT_PAGINATION_CACHE_SIZE,
   PaginationCache,
   buildPaginationCacheKey,
+  type PaginationCacheStats,
 } from './paginationCache';
 import {
   computeReaderCardMetrics,
   quantizeViewportBucket,
   type ViewportFit,
 } from './viewportMetrics';
+
+export interface DocumentRevision {
+  contentRevision?: number;
+  extractionVersion?: number;
+  layoutVersion?: number;
+}
 
 export interface DisplaySlideItem {
   item: FeedSlideItem;
@@ -27,6 +36,7 @@ export interface ReadingPositionAnchor {
 
 export interface PaginateRequest {
   items: readonly FeedSlideItem[];
+  documentRevision?: DocumentRevision;
   windowWidth: number;
   viewportWidth: number;
   viewportHeight: number;
@@ -36,34 +46,69 @@ export interface PaginateRequest {
   cache?: PaginationCache<DisplaySlideItem[]>;
 }
 
-const defaultCache = new PaginationCache<DisplaySlideItem[]>();
+function estimateDisplayItemsBytes(entries: readonly DisplaySlideItem[]): number {
+  let bytes = 64;
+  for (let i = 0; i < entries.length; i += 1) {
+    const s = entries[i]!.item.slide;
+    bytes +=
+      160 +
+      ((s.body?.length ?? 0) + (s.heading?.length ?? 0) + (s.chapterLabel?.length ?? 0)) * 2 +
+      (s.blocks?.length ?? 0) * 96 +
+      entries[i]!.sourceSlideIds.length * 40;
+  }
+  return bytes;
+}
+
+const defaultCache = new PaginationCache<DisplaySlideItem[]>(DEFAULT_PAGINATION_CACHE_SIZE, {
+  maxTotalBytes: DEFAULT_PAGINATION_CACHE_MAX_BYTES,
+  weightFn: estimateDisplayItemsBytes,
+});
 
 export function clearPaginationCache(): void {
   defaultCache.clear();
 }
 
-/**
- * Computes a lightweight fingerprint for a slide list so cache keys invalidate
- * whenever slides are added, removed, reordered, or edited.
- */
-export function computeDocumentVersion(items: readonly FeedSlideItem[]): string {
-  if (items.length === 0) {
-    return '0:empty';
+export function getPaginationCacheStats(): PaginationCacheStats {
+  return defaultCache.getStats();
+}
+
+function fnv1aUpdate(hash: number, str: string): number {
+  let h = hash >>> 0;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
   }
-  const first = items[0]!;
-  const last = items[items.length - 1]!;
-  let charChecksum = 0;
+  return h;
+}
+
+/**
+ * Computes a collision-resistant revision + content fingerprint (FNV-1a across every slide's
+ * ID, text, block count, anchors, and schema versions, plus explicit DocumentRevision metadata).
+ */
+export function computeDocumentVersion(
+  items: readonly FeedSlideItem[],
+  revision?: DocumentRevision,
+): string {
+  const revTag = `r${revision?.contentRevision ?? 0}_e${revision?.extractionVersion ?? 0}_l${revision?.layoutVersion ?? 0}`;
+  if (items.length === 0) {
+    return `0:${revTag}:empty`;
+  }
+  let hash = 0x811c9dc5;
   for (let i = 0; i < items.length; i += 1) {
     const s = items[i]!.slide;
-    charChecksum =
-      (charChecksum +
-        (s.body?.length ?? 0) +
-        (s.heading?.length ?? 0) +
-        s.anchor.sourcePageIndex * 31 +
-        s.anchor.blockOffset * 7) |
-      0;
+    hash = fnv1aUpdate(hash, s.id);
+    hash = fnv1aUpdate(hash, '|');
+    hash = fnv1aUpdate(hash, s.heading ?? '');
+    hash = fnv1aUpdate(hash, '|');
+    hash = fnv1aUpdate(hash, s.body ?? s.summary ?? '');
+    hash = fnv1aUpdate(hash, '|');
+    hash = fnv1aUpdate(
+      hash,
+      `${s.anchor.sourcePageIndex}:${s.anchor.blockOffset}:${s.blocks?.length ?? 0}:${s.extractionVersion ?? 0}:${s.layoutVersion ?? 0}`,
+    );
+    hash = fnv1aUpdate(hash, ';');
   }
-  return `${items.length}:${first.slide.id}:${last.slide.id}:${charChecksum}`;
+  return `${items.length}:${revTag}:${(hash >>> 0).toString(16)}`;
 }
 
 export function buildAnchorFromDisplayItem(
@@ -80,14 +125,6 @@ export function buildAnchorFromDisplayItem(
   };
 }
 
-/**
- * Resolves the best display slide index for a saved source anchor across
- * repaginations (resize, font-scale change, density change).
- * Preference order:
- * 1. Exact overlap on `sourceSlideIds`
- * 2. Matching `(documentId, sourcePageIndex)` with nearest `blockOffset`
- * 3. Clamped `fallbackSourceIndex`
- */
 export function resolveDisplayIndexByAnchor(
   displayItems: readonly DisplaySlideItem[],
   anchor: ReadingPositionAnchor | null,
@@ -149,6 +186,7 @@ export function getPaginatedDisplayItems(req: PaginateRequest): {
 } {
   const {
     items,
+    documentRevision,
     windowWidth,
     viewportWidth,
     viewportHeight,
@@ -182,13 +220,11 @@ export function getPaginatedDisplayItems(req: PaginateRequest): {
   }
 
   const docId =
-    items.length > 0
-      ? items[0]!.slide.anchor.documentId +
-        (items.some((e) => e.slide.anchor.documentId !== items[0]!.slide.anchor.documentId)
-          ? ':multi'
-          : '')
-      : 'empty';
-  const docVersion = computeDocumentVersion(items);
+    items[0]!.slide.anchor.documentId +
+    (items.some((e) => e.slide.anchor.documentId !== items[0]!.slide.anchor.documentId)
+      ? ':multi'
+      : '');
+  const docVersion = computeDocumentVersion(items, documentRevision);
   const viewportBucket = quantizeViewportBucket(
     windowWidth,
     viewportWidth,

@@ -488,4 +488,132 @@ describe('F10-F13 IndexedDB integrity', () => {
     const remaining = (await listPdfBlobIds()).sort();
     expect(remaining).toEqual([activeDoc.id, trashedDoc.id].sort());
   });
+
+  it('publishes string generationId + doc + job atomically and rejects stale progress writes', async () => {
+    const mock = createFakeIndexedDb();
+    vi.stubGlobal('indexedDB', mock.fakeIdb);
+    const {
+      scrollRepository,
+      stageAndPublishSlides,
+      updateImportJobIfActive,
+    } = await import('../repository.web');
+
+    const doc = makeDoc({ id: 'doc_pub', status: 'parsing', slideCount: 0 });
+    await scrollRepository.upsertDocument(doc);
+    const job: ImportJob = {
+      id: 'job_pub_1',
+      documentId: doc.id,
+      status: 'persisting',
+      processedPages: 1,
+      totalPages: 2,
+      generationId: 'gen_alpha',
+      createdAt: doc.createdAt,
+      updatedAt: doc.updatedAt,
+    };
+    await scrollRepository.upsertImportJob(job);
+
+    const pub = await stageAndPublishSlides({
+      documentId: doc.id,
+      slides: [makeSlide(doc.id, 0), makeSlide(doc.id, 1)],
+      generationId: 'gen_alpha',
+      pageCount: 2,
+      truncated: true,
+      truncationReason: 'Stopped at 2-page cap.',
+      originalPdfAvailable: true,
+      job,
+      nowIso: '2026-12-27T12:00:00.000Z',
+    });
+
+    expect(pub.document.status).toBe('ready');
+    expect(pub.document.activeGenerationId).toBe('gen_alpha');
+    expect(pub.document.contentRevision).toBe(1);
+    expect(pub.document.truncated).toBe(true);
+    expect(pub.document.originalPdfAvailable).toBe(true);
+    expect((await scrollRepository.listImportJobs(doc.id))[0]?.status).toBe('completed');
+    expect((await scrollRepository.getSlides(doc.id)).length).toBe(2);
+
+    // Late progress update must NOT revert completed job back to extracting.
+    const accepted = await updateImportJobIfActive({
+      ...job,
+      status: 'extracting',
+      progress: 50,
+    });
+    expect(accepted).toBe(false);
+    expect((await scrollRepository.listImportJobs(doc.id))[0]?.status).toBe('completed');
+  });
+
+  it('skips locked active imports during startup recovery', async () => {
+    const mock = createFakeIndexedDb();
+    vi.stubGlobal('indexedDB', mock.fakeIdb);
+    vi.stubGlobal('navigator', {});
+
+    const { scrollRepository } = await import('../repository.web');
+    const { tryWithDocumentImportLock } = await import('../../import/importLock.web');
+
+    const activeDoc = makeDoc({ id: 'doc_tab_a', status: 'parsing', slideCount: 0 });
+    await scrollRepository.upsertDocument(activeDoc);
+    await scrollRepository.upsertImportJob({
+      id: 'job_tab_a',
+      documentId: activeDoc.id,
+      status: 'extracting',
+      processedPages: 1,
+      totalPages: 10,
+      generationId: 'gen_live',
+      createdAt: activeDoc.createdAt,
+      updatedAt: activeDoc.updatedAt,
+    });
+
+    await tryWithDocumentImportLock(activeDoc.id, async () => {
+      await scrollRepository.recoverInterruptedImports('2026-12-27T12:05:00.000Z');
+      expect((await scrollRepository.getDocument(activeDoc.id))?.status).toBe('parsing');
+      expect((await scrollRepository.listImportJobs(activeDoc.id))[0]?.status).toBe('extracting');
+    });
+  });
+
+  it('returns typed BlobSaveResult, supports removing only original PDF, and updates prefs/stats atomically', async () => {
+    const mock = createFakeIndexedDb();
+    vi.stubGlobal('indexedDB', mock.fakeIdb);
+
+    const {
+      scrollRepository,
+      patchPrefs,
+      removeCachedOriginalPdf,
+      getStorageDiagnostics,
+    } = await import('../repository.web');
+    const { savePdfBlobDetailed, getBlobStoreDiagnostics } = await import('../../pdf/pdfBlobStore.web');
+
+    const tooBig = new Blob([new Uint8Array(26 * 1024 * 1024)]);
+    const bigRes = await savePdfBlobDetailed('doc_big', tooBig);
+    expect(bigRes.ok).toBe(false);
+    if (!bigRes.ok) expect(bigRes.reason).toBe('too_large');
+
+    const doc = makeDoc({ id: 'doc_blob_rm', status: 'ready', slideCount: 1, originalPdfAvailable: true });
+    await scrollRepository.upsertDocument(doc);
+    await scrollRepository.replaceSlides(doc.id, [makeSlide(doc.id, 0)], { generation: 900 });
+    expect((await savePdfBlobDetailed(doc.id, new Blob(['%PDF-1.7']))).ok).toBe(true);
+
+    const diagBefore = await getBlobStoreDiagnostics();
+    expect(diagBefore.blobCount).toBe(1);
+    expect(diagBefore.inconsistentIds).toEqual([]);
+
+    const rm = await removeCachedOriginalPdf(doc.id);
+    expect(rm.ok).toBe(true);
+    expect((await scrollRepository.getDocument(doc.id))?.originalPdfAvailable).toBe(false);
+    expect((await scrollRepository.getSlides(doc.id)).length).toBe(1);
+
+    await patchPrefs({ fontScale: 1.15 });
+    const p2 = await patchPrefs({ density: 'airy' });
+    expect(p2.fontScale).toBe(1.15);
+    expect(p2.density).toBe('airy');
+
+    const r1 = await scrollRepository.recordSlideRead();
+    const r2 = await scrollRepository.recordSlideRead();
+    expect(r1.totalSlidesRead).toBe(1);
+    expect(r2.totalSlidesRead).toBe(2);
+
+    const fullDiag = await getStorageDiagnostics();
+    expect(fullDiag.prefsCorrupt).toBe(false);
+    expect(fullDiag.statsCorrupt).toBe(false);
+    expect(fullDiag.pendingDeletions).toBe(0);
+  });
 });

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Pressable, ScrollView, Text, View, useWindowDimensions } from 'react-native';
+import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useSelector } from '@legendapp/state/react';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
@@ -12,7 +12,18 @@ import {
   type ReaderThemeMode,
 } from '@scroll/contracts';
 import { uiState$ } from '../src/state/uiState';
+import {
+  applyPendingPwaUpdate,
+  getPwaStatus,
+  subscribePwaStatus,
+  type PwaStatus,
+} from '../src/pwa/registerPwa';
 import { scrollRepository } from '../src/storage/repository';
+import {
+  getWebStorageDiagnostics,
+  requestWebPersistentStorage,
+  type WebStorageDiagnosticsSummary,
+} from '../src/storage/webControls';
 import { Icon } from '../src/ui/Icon';
 import { Keycap } from '../src/ui/Keycap';
 import { ResponsiveShell } from '../src/ui/ResponsiveShell';
@@ -53,17 +64,57 @@ export default function SettingsScreen() {
 
   const [counts, setCounts] = useState({ docs: 0, bookmarks: 0, notes: 0 });
   const [confirmReset, setConfirmReset] = useState(false);
+  const [webDiag, setWebDiag] = useState<WebStorageDiagnosticsSummary | null>(null);
+  const [persistNotice, setPersistNotice] = useState<string | null>(null);
+  const [pwaStatus, setPwaStatus] = useState<PwaStatus>(() => getPwaStatus());
 
   useEffect(() => {
+    let cancelled = false;
     Promise.all([
       scrollRepository.listDocuments(),
       scrollRepository.listBookmarks(),
       scrollRepository.listNotes(),
     ])
       .then(([docs, bms, notes]) => {
-        setCounts({ docs: docs.length, bookmarks: bms.length, notes: notes.length });
+        if (!cancelled) {
+          setCounts({ docs: docs.length, bookmarks: bms.length, notes: notes.length });
+        }
       })
-      .catch(() => {});
+      .catch(() => undefined);
+
+    if (Platform.OS === 'web') {
+      void getWebStorageDiagnostics()
+        .then((diag) => {
+          if (!cancelled) setWebDiag(diag);
+        })
+        .catch(() => undefined);
+    }
+
+    const unsubscribe = subscribePwaStatus((status) => {
+      if (!cancelled) setPwaStatus(status);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
+
+  const handleRequestPersist = useCallback(async () => {
+    const granted = await requestWebPersistentStorage();
+    setPersistNotice(
+      granted
+        ? 'Persistent storage enabled.'
+        : 'Browser kept storage as best-effort.',
+    );
+    const diag = await getWebStorageDiagnostics().catch(() => null);
+    if (diag) setWebDiag(diag);
+  }, []);
+
+  const handleApplyPwaUpdate = useCallback(() => {
+    const sent = applyPendingPwaUpdate();
+    if (sent && typeof window !== 'undefined') {
+      setTimeout(() => window.location.reload(), 250);
+    }
   }, []);
 
   const persistPatch = useCallback(async (patch: Partial<ReaderPrefs>) => {
@@ -268,7 +319,49 @@ export default function SettingsScreen() {
                 Max PDF: {Math.round(PDF_SECURITY_LIMITS.maxPdfBytes / (1024 * 1024))} MB · Bitmap cap:{' '}
                 {PDF_SECURITY_LIMITS.maxBitmapWidthPx}px
               </Text>
+              {Platform.OS === 'web' && webDiag?.supported ? (
+                <>
+                  <Text style={styles.infoLine}>
+                    Cached originals: {webDiag.blobCount} (
+                    {(webDiag.blobTotalBytes / (1024 * 1024)).toFixed(1)} MB)
+                  </Text>
+                  {webDiag.usageBytes !== null && webDiag.quotaBytes !== null ? (
+                    <Text style={styles.infoLine}>
+                      Browser quota: {(webDiag.usageBytes / (1024 * 1024)).toFixed(1)} /{' '}
+                      {(webDiag.quotaBytes / (1024 * 1024)).toFixed(0)} MB (
+                      {webDiag.persisted ? 'Persistent' : 'Best-effort'})
+                    </Text>
+                  ) : null}
+                  {webDiag.pendingDeletions > 0 || webDiag.cleanupErrors.length > 0 ? (
+                    <Text style={styles.infoLine}>
+                      Pending cleanup: {webDiag.pendingDeletions} · Errors:{' '}
+                      {webDiag.cleanupErrors.length}
+                    </Text>
+                  ) : null}
+                  {webDiag.prefsCorrupt || webDiag.statsCorrupt ? (
+                    <Text style={styles.infoLine}>
+                      Recovered corrupt local preference/stat record.
+                    </Text>
+                  ) : null}
+                </>
+              ) : null}
+              {persistNotice ? <Text style={styles.infoLine}>{persistNotice}</Text> : null}
+              {Platform.OS === 'web' && pwaStatus.lastError ? (
+                <Text style={styles.infoLine}>Offline cache: {pwaStatus.lastError}</Text>
+              ) : null}
             </View>
+
+            {Platform.OS === 'web' && pwaStatus.updateAvailable ? (
+              <Pressable onPress={handleApplyPwaUpdate} style={styles.optionActive}>
+                <Text style={styles.optionActiveText}>Update ready — Reload app</Text>
+              </Pressable>
+            ) : null}
+
+            {Platform.OS === 'web' && webDiag?.supported && !webDiag.persisted ? (
+              <Pressable onPress={() => void handleRequestPersist()} style={styles.resetBtn}>
+                <Text style={styles.resetBtnText}>Keep offline storage persistent</Text>
+              </Pressable>
+            ) : null}
 
             {confirmReset ? (
               <View style={styles.optionRow}>

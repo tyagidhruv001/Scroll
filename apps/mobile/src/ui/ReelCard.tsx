@@ -1,4 +1,4 @@
-import React, { memo, useRef } from 'react';
+import React, { memo, useEffect, useRef } from 'react';
 import {
   Image,
   Pressable,
@@ -31,6 +31,7 @@ interface ReelCardProps {
   slide: Slide;
   docPageCount: number;
   height: number;
+  viewportWidth?: number;
   fontScale: number;
   density: CardDensity;
   showRightRail: boolean;
@@ -62,6 +63,7 @@ export const ReelCard = memo(function ReelCard({
   slide,
   docPageCount,
   height,
+  viewportWidth,
   fontScale,
   density,
   showRightRail,
@@ -84,6 +86,15 @@ export const ReelCard = memo(function ReelCard({
   const lastTapRef = useRef(0);
   const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  useEffect(() => {
+    return () => {
+      if (singleTapTimerRef.current) {
+        clearTimeout(singleTapTimerRef.current);
+        singleTapTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const stampScale = useSharedValue(0);
   const stampOpacity = useSharedValue(0);
   const stampX = useSharedValue(0);
@@ -102,7 +113,7 @@ export const ReelCard = memo(function ReelCard({
     bodyLh,
   } = computeReaderCardMetrics({
     windowWidth: width,
-    viewportWidth: width,
+    viewportWidth: viewportWidth && viewportWidth > 0 ? viewportWidth : width,
     viewportHeight: height,
     fontScale,
     density,

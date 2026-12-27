@@ -1,27 +1,88 @@
-import { PDF_SECURITY_LIMITS } from '@scroll/contracts';
+import {
+  PDF_SECURITY_LIMITS,
+  estimateSlidesByteSize,
+} from '@scroll/contracts';
 import type { ExtractPdfOptions, ExtractPdfResult } from './extractPdf';
 import { WEB_PDF_BUDGET } from './webMemoryBudget';
-import type { PdfWorkerMessage, PdfWorkerRequest } from './workerProtocol';
+import {
+  PDF_WORKER_PROTOCOL_VERSION,
+  parsePdfWorkerResponse,
+  type PdfWorkerRequest,
+} from './workerProtocol';
 
-const CANCEL_MSG_GRACE_NOTE = 'terminate';
+const CANCEL_GRACE_MS = 1_500;
 let jobCounter = 0;
 
 function nextJobId(): string {
   jobCounter += 1;
-  return `pdfjob_${Date.now()}_${jobCounter}`;
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === 'function') {
+    return `pdfjob_${c.randomUUID()}`;
+  }
+  return `pdfjob_${Date.now().toString(36)}_${jobCounter}`;
 }
 
-/**
- * Main-thread PDF Worker Manager.
- * Runs the ENTIRE extraction pipeline off the UI thread inside the dedicated
- * module worker `/pdfjs/process-worker.mjs`:
- * - PDF.js loading + `PDFDataRangeTransport` (`Blob.slice`, zero full-file copy)
- * - Streaming `page.streamTextContent()` with immediate budget cancellation (F01/F02)
- * - Timeout & abort teardown + guaranteed `worker.terminate()` fallback (F03)
- * - Viewport-transformed spatial layout reconstruction (F04/F05)
- * - `@scroll/reel-core` reflow + slide validation
- */
-export function extractPdfToSlides(
+interface QueuedJob {
+  jobId: string;
+  options: ExtractPdfOptions;
+  resolve: (result: ExtractPdfResult) => void;
+  removeAbortListener: () => void;
+  cancelled: boolean;
+}
+
+const jobQueue: QueuedJob[] = [];
+let activeWorkerCount = 0;
+
+export function getPdfWorkerQueueStats(): {
+  active: number;
+  queued: number;
+  maxConcurrent: number;
+  maxQueueSize: number;
+} {
+  return {
+    active: activeWorkerCount,
+    queued: jobQueue.length,
+    maxConcurrent: PDF_SECURITY_LIMITS.maxConcurrentWorkers,
+    maxQueueSize: PDF_SECURITY_LIMITS.maxWorkerQueueSize,
+  };
+}
+
+function pumpQueue(): void {
+  while (
+    activeWorkerCount < PDF_SECURITY_LIMITS.maxConcurrentWorkers &&
+    jobQueue.length > 0
+  ) {
+    const next = jobQueue.shift()!;
+    next.removeAbortListener();
+    if (next.cancelled || next.options.signal?.aborted) {
+      next.resolve({
+        ok: false,
+        canceled: true,
+        reason: 'Conversion canceled.',
+      });
+      continue;
+    }
+    activeWorkerCount += 1;
+    void runInWorker(next.jobId, next.options).then(
+      (result) => {
+        activeWorkerCount = Math.max(0, activeWorkerCount - 1);
+        next.resolve(result);
+        pumpQueue();
+      },
+      (err: unknown) => {
+        activeWorkerCount = Math.max(0, activeWorkerCount - 1);
+        next.resolve({
+          ok: false,
+          reason: err instanceof Error ? err.message : 'PDF processing worker failed.',
+        });
+        pumpQueue();
+      },
+    );
+  }
+}
+
+function runInWorker(
+  jobId: string,
   options: ExtractPdfOptions,
 ): Promise<ExtractPdfResult> {
   if (options.signal?.aborted) {
@@ -35,6 +96,19 @@ export function extractPdfToSlides(
     return Promise.resolve({
       ok: false,
       reason: 'Web Worker PDF processing is unavailable in this environment.',
+    });
+  }
+  if (options.file.size <= 0) {
+    return Promise.resolve({
+      ok: false,
+      reason: 'PDF file is empty.',
+    });
+  }
+  if (options.file.size > WEB_PDF_BUDGET.maxPdfBytes) {
+    const limitMb = Math.round(WEB_PDF_BUDGET.maxPdfBytes / (1024 * 1024));
+    return Promise.resolve({
+      ok: false,
+      reason: `PDF exceeds the ${limitMb} MB browser limit.`,
     });
   }
 
@@ -56,18 +130,23 @@ export function extractPdfToSlides(
   const totalProcessingTimeoutMs = WEB_PDF_BUDGET.totalProcessingTimeoutMs;
   const renderTimeoutMs = PDF_SECURITY_LIMITS.renderTimeoutMs;
 
-  const jobId = nextJobId();
   const workerUrl = `${window.location.origin}/pdfjs/process-worker.mjs`;
 
   return new Promise<ExtractPdfResult>((resolve) => {
     let worker: Worker | null = null;
     let settled = false;
+    let cancelRequested = false;
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelGraceTimer: ReturnType<typeof setTimeout> | null = null;
 
     const cleanup = () => {
       if (timeoutTimer) {
         clearTimeout(timeoutTimer);
         timeoutTimer = null;
+      }
+      if (cancelGraceTimer) {
+        clearTimeout(cancelGraceTimer);
+        cancelGraceTimer = null;
       }
       if (options.signal) {
         options.signal.removeEventListener('abort', onAbort);
@@ -88,16 +167,31 @@ export function extractPdfToSlides(
       resolve(result);
     };
 
-    const onAbort = () => {
-      if (settled) return;
+    const sendCancelWithGrace = (reasonResult: ExtractPdfResult) => {
+      if (settled || cancelRequested) return;
+      cancelRequested = true;
       try {
-        const cancelMsg: PdfWorkerRequest = { type: 'CANCEL', jobId };
+        const cancelMsg: PdfWorkerRequest = {
+          protocolVersion: PDF_WORKER_PROTOCOL_VERSION,
+          type: 'CANCEL',
+          jobId,
+        };
         worker?.postMessage(cancelMsg);
       } catch {
-        // Ignore postMessage failure if worker is already dying.
+        finish(reasonResult);
+        return;
       }
-      void CANCEL_MSG_GRACE_NOTE;
-      finish({ ok: false, canceled: true, reason: 'Conversion canceled.' });
+      cancelGraceTimer = setTimeout(() => {
+        finish(reasonResult);
+      }, CANCEL_GRACE_MS);
+    };
+
+    const onAbort = () => {
+      sendCancelWithGrace({
+        ok: false,
+        canceled: true,
+        reason: 'Conversion canceled.',
+      });
     };
 
     try {
@@ -113,20 +207,42 @@ export function extractPdfToSlides(
       return;
     }
 
-    worker.onmessage = (event: MessageEvent<PdfWorkerMessage>) => {
-      const msg = event.data;
-      if (!msg || typeof msg !== 'object' || msg.jobId !== jobId) {
+    worker.onmessage = (event: MessageEvent<unknown>) => {
+      const parsed = parsePdfWorkerResponse(event.data);
+      if (!parsed.ok) {
+        finish({
+          ok: false,
+          reason: `Invalid message from PDF worker: ${parsed.error}`,
+        });
+        return;
+      }
+      const msg = parsed.data;
+      if (msg.jobId !== jobId) {
         return;
       }
       switch (msg.type) {
         case 'PROGRESS':
-          options.onProgress?.({
-            currentPage: msg.page,
-            totalPages: msg.total,
-            phase: msg.phase,
-          });
+          if (!cancelRequested) {
+            options.onProgress?.({
+              currentPage: msg.page,
+              totalPages: msg.total,
+              phase: msg.phase,
+            });
+          }
           return;
-        case 'COMPLETE':
+        case 'COMPLETE': {
+          if (cancelRequested) {
+            finish({ ok: false, canceled: true, reason: 'Conversion canceled.' });
+            return;
+          }
+          const totalBytes = estimateSlidesByteSize(msg.slides);
+          if (totalBytes > PDF_SECURITY_LIMITS.maxAggregateSlidesBytes) {
+            finish({
+              ok: false,
+              reason: 'Converted slides exceed the browser storage safety limit.',
+            });
+            return;
+          }
           finish({
             ok: true,
             pageCount: msg.pageCount,
@@ -135,6 +251,7 @@ export function extractPdfToSlides(
             slides: msg.slides,
           });
           return;
+        }
         case 'CANCELED':
           finish({
             ok: false,
@@ -169,23 +286,33 @@ export function extractPdfToSlides(
       options.signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    // Hard wall-clock kill: terminates the worker outright if an operation hangs.
     timeoutTimer = setTimeout(() => {
-      finish({
+      if (cancelRequested) {
+        finish({
+          ok: false,
+          reason: `PDF processing exceeded the ${Math.round(totalProcessingTimeoutMs / 1000)}s safety timeout.`,
+        });
+        return;
+      }
+      sendCancelWithGrace({
         ok: false,
         reason: `PDF processing exceeded the ${Math.round(totalProcessingTimeoutMs / 1000)}s safety timeout.`,
       });
     }, totalProcessingTimeoutMs + 1000);
 
     const startMsg: PdfWorkerRequest = {
+      protocolVersion: PDF_WORKER_PROTOCOL_VERSION,
       type: 'START',
       jobId,
       documentId: options.documentId,
       file: options.file,
       maxPages,
       maxTextItemsPerPage: WEB_PDF_BUDGET.maxTextItemsPerPage,
+      maxTotalTextItems: PDF_SECURITY_LIMITS.maxTotalTextItems,
+      maxCharsPerPage: PDF_SECURITY_LIMITS.maxCharsPerPage,
       maxExtractedChars,
       maxSlides,
+      maxAggregateSlidesBytes: PDF_SECURITY_LIMITS.maxAggregateSlidesBytes,
       renderTimeoutMs,
       totalProcessingTimeoutMs,
     };
@@ -201,5 +328,64 @@ export function extractPdfToSlides(
             : 'Failed to dispatch PDF to worker.',
       });
     }
+  });
+}
+
+/**
+ * Main-thread PDF Worker Manager with bounded single-active-worker FIFO queue,
+ * Zod-validated versioned protocol, and cooperative CANCEL -> grace -> terminate.
+ */
+export function extractPdfToSlides(
+  options: ExtractPdfOptions,
+): Promise<ExtractPdfResult> {
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      ok: false,
+      canceled: true,
+      reason: 'Conversion canceled.',
+    });
+  }
+  if (
+    activeWorkerCount >= PDF_SECURITY_LIMITS.maxConcurrentWorkers &&
+    jobQueue.length >= PDF_SECURITY_LIMITS.maxWorkerQueueSize
+  ) {
+    return Promise.resolve({
+      ok: false,
+      reason: `PDF import queue is full (max ${PDF_SECURITY_LIMITS.maxWorkerQueueSize} queued). Wait for an active conversion to finish.`,
+    });
+  }
+
+  const jobId = nextJobId();
+  return new Promise<ExtractPdfResult>((resolve) => {
+    const entry: QueuedJob = {
+      jobId,
+      options,
+      resolve,
+      removeAbortListener: () => undefined,
+      cancelled: false,
+    };
+
+    if (options.signal) {
+      const onQueuedAbort = () => {
+        entry.cancelled = true;
+        const idx = jobQueue.indexOf(entry);
+        if (idx >= 0) {
+          jobQueue.splice(idx, 1);
+          entry.removeAbortListener();
+          entry.resolve({
+            ok: false,
+            canceled: true,
+            reason: 'Conversion canceled.',
+          });
+        }
+      };
+      options.signal.addEventListener('abort', onQueuedAbort, { once: true });
+      entry.removeAbortListener = () => {
+        options.signal?.removeEventListener('abort', onQueuedAbort);
+      };
+    }
+
+    jobQueue.push(entry);
+    pumpQueue();
   });
 }

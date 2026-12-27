@@ -15,6 +15,7 @@ export default function ReelsScreen() {
   const router = useRouter();
   const [items, setItems] = useState<FeedSlideItem[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isSeeding, setIsSeeding] = useState(false);
 
   const libraryRevision = useSelector(uiState$.libraryRevision);
@@ -23,6 +24,9 @@ export default function ReelsScreen() {
     try {
       const slides = await scrollRepository.listAllFeedSlides();
       setItems(slides);
+      setLoadError(null);
+    } catch (err: unknown) {
+      setLoadError(err instanceof Error ? err.message : 'Could not read local storage.');
     } finally {
       setLoaded(true);
     }
@@ -48,6 +52,8 @@ export default function ReelsScreen() {
         await scrollRepository.replaceSlides(doc.id, slides);
       }
       uiState$.libraryRevision.set((prev) => prev + 1);
+    } catch (err: unknown) {
+      setLoadError(err instanceof Error ? err.message : 'Failed to load starter decks.');
     } finally {
       setIsSeeding(false);
     }
@@ -56,7 +62,19 @@ export default function ReelsScreen() {
   return (
     <ResponsiveShell activeNav="reels" variant="stage">
       <View style={styles.body}>
-        {loaded && items.length === 0 ? (
+        {!loaded ? (
+          <View style={styles.empty}>
+            <Text style={styles.emptyBody}>Loading…</Text>
+          </View>
+        ) : loadError ? (
+          <View style={styles.empty}>
+            <Text style={styles.emptyTitle}>Storage unavailable</Text>
+            <Text style={styles.emptyBody}>{loadError}</Text>
+            <Pressable onPress={() => void loadFeed()} style={styles.primaryBtn}>
+              <Text style={styles.primaryBtnText}>Retry</Text>
+            </Pressable>
+          </View>
+        ) : items.length === 0 ? (
           <View style={styles.empty}>
             <Text style={styles.emptyTitle}>No PDF scrolls yet</Text>
             <Text style={styles.emptyBody}>
@@ -84,7 +102,7 @@ export default function ReelsScreen() {
         ) : (
           <ReelFeed
             items={items}
-            activeTitle="The Architecture of Attention.pdf"
+            activeTitle={items[0]?.docTitle ?? 'Scroll'}
             activeSubtitle="Active PDF"
             onAddPdf={() => router.push('/convert')}
           />

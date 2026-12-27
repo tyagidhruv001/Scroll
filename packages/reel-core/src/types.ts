@@ -23,10 +23,18 @@ export interface RawPageInput {
 export type ReelSlideKind = 'text' | 'image' | 'mixed';
 export type ReelSlideVariant = 'standard' | 'chapter' | 'quote' | 'keypoint';
 
+export interface BlockBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface BlockSourceMeta {
   id?: string;
   sourcePage?: number;
   sourceBlockIndex?: number;
+  bounds?: BlockBounds;
 }
 
 export interface TableRow {

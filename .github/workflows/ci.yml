@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI: 'true'
+  EXPO_NO_TELEMETRY: '1'
+
+jobs:
+  verify:
+    name: Typecheck, Test & Web Export
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.2'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck all packages
+        run: pnpm -r typecheck
+
+      - name: Run unit & service worker tests
+        run: pnpm -r test
+
+      - name: Export web bundle (PDF worker + Expo + SW stamp)
+        run: pnpm --filter @scroll/mobile export:web
+
+      - name: Verify exported PWA & PDF worker artifacts
+        shell: bash
+        run: |
+          node <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const dist = path.resolve('apps/mobile/dist');
+          const required = [
+            'index.html',
+            'manifest.webmanifest',
+            'sw.js',
+            'pdfjs/process-worker.mjs',
+            'pdfjs/pdf.min.mjs',
+            'pdfjs/pdf.worker.min.mjs',
+          ];
+          for (const rel of required) {
+            const full = path.join(dist, rel);
+            if (!fs.existsSync(full) || fs.statSync(full).size === 0) {
+              throw new Error(`Missing or empty build artifact: ${rel}`);
+            }
+          }
+          const sw = fs.readFileSync(path.join(dist, 'sw.js'), 'utf8');
+          if (sw.includes("const CACHE_NAME = 'scroll-shell-v1';") || sw.includes('__SCROLL_REQUIRED_PRECACHE__')) {
+            throw new Error('dist/sw.js was not properly stamped');
+          }
+          console.log('Verified required dist/ PWA and PDF worker artifacts.');
+          EOF
+
+      - name: Upload web export artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-web-dist
+          path: apps/mobile/dist/
+          if-no-files-found: error
+          retention-days: 7

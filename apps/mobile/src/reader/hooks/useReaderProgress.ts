@@ -119,9 +119,12 @@ export function useReaderProgress({
 
       if (!seenSlideIdsRef.current.has(primarySource.slide.id)) {
         seenSlideIdsRef.current.add(primarySource.slide.id);
-        void scrollRepository.recordSlideRead().then(() => {
-          uiState$.statsRevision.set((prev) => prev + 1);
-        });
+        void scrollRepository
+          .recordSlideRead()
+          .then(() => {
+            uiState$.statsRevision.set((prev) => prev + 1);
+          })
+          .catch(() => undefined);
       }
       onSlideSettled?.(primarySource, display.primarySourceIndex);
     },
@@ -135,9 +138,12 @@ export function useReaderProgress({
     const primarySource = items[currentDisplay.primarySourceIndex] ?? currentDisplay.item;
     if (!seenSlideIdsRef.current.has(primarySource.slide.id)) {
       seenSlideIdsRef.current.add(primarySource.slide.id);
-      void scrollRepository.recordSlideRead().then(() => {
-        uiState$.statsRevision.set((prev) => prev + 1);
-      });
+      void scrollRepository
+        .recordSlideRead()
+        .then(() => {
+          uiState$.statsRevision.set((prev) => prev + 1);
+        })
+        .catch(() => undefined);
     }
   }, [anchorRef, currentDisplay, items]);
 

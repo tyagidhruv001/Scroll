@@ -4,7 +4,11 @@ import {
   type StreamLoadingTaskLike,
 } from './streamExtract';
 import { WEB_PDF_BUDGET } from './webMemoryBudget';
-import type { PdfWorkerMessage, PdfWorkerRequest } from './workerProtocol';
+import {
+  PDF_WORKER_PROTOCOL_VERSION,
+  parsePdfWorkerRequest,
+  type PdfWorkerMessage,
+} from './workerProtocol';
 
 interface PdfJsWorkerModuleLike {
   GlobalWorkerOptions: { workerSrc: string };
@@ -21,18 +25,65 @@ interface PdfJsWorkerModuleLike {
 }
 
 const workerScope = globalThis as unknown as {
-  onmessage: ((event: MessageEvent<PdfWorkerRequest>) => void) | null;
+  onmessage: ((event: MessageEvent<unknown>) => void) | null;
   postMessage(message: PdfWorkerMessage): void;
+  pdfjsWorker?: { WorkerMessageHandler?: unknown };
 };
+
+// Capture native postMessage once so internal PDF.js worker bootstrap cannot hijack or break it.
+const rawPostMessage = workerScope.postMessage.bind(workerScope);
 
 let pdfjsPromise: Promise<PdfJsWorkerModuleLike> | null = null;
 const activeJobs = new Map<string, AbortController>();
+
+async function ensurePdfJsWorkerHandlerLoaded(): Promise<void> {
+  if (workerScope.pdfjsWorker?.WorkerMessageHandler) {
+    return;
+  }
+  // pdf.worker.min.mjs auto-calls WorkerMessageHandler.initializeFromPort(self) on module
+  // evaluation when window is undefined and typeof self.postMessage === 'function'.
+  // That leaks { sourceName: 'worker', targetName: 'main', action: 'ready' } onto the outer
+  // worker channel and attaches a listener to self. Temporarily shadowing postMessage during
+  // this import suppresses self-binding while preserving globalThis.pdfjsWorker so pdf.min.mjs
+  // runs cleanly over its internal LoopbackPort inside this single dedicated worker thread.
+  const hadOwn = Object.prototype.hasOwnProperty.call(globalThis, 'postMessage');
+  const prevDesc = hadOwn ? Object.getOwnPropertyDescriptor(globalThis, 'postMessage') : undefined;
+  let shadowed = false;
+  try {
+    Object.defineProperty(globalThis, 'postMessage', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    shadowed = true;
+  } catch {
+    shadowed = false;
+  }
+  try {
+    // @ts-expect-error -- runtime-served same-origin module in public/pdfjs/
+    const workerMod = (await import('./pdf.worker.min.mjs')) as {
+      WorkerMessageHandler?: unknown;
+    };
+    if (!workerScope.pdfjsWorker?.WorkerMessageHandler && workerMod?.WorkerMessageHandler) {
+      workerScope.pdfjsWorker = { WorkerMessageHandler: workerMod.WorkerMessageHandler };
+    }
+  } finally {
+    if (shadowed) {
+      if (hadOwn && prevDesc) {
+        Object.defineProperty(globalThis, 'postMessage', prevDesc);
+      } else {
+        delete (globalThis as { postMessage?: unknown }).postMessage;
+      }
+    }
+  }
+}
 
 function loadPdfJsInWorker(): Promise<PdfJsWorkerModuleLike> {
   if (pdfjsPromise) {
     return pdfjsPromise;
   }
   const pending = (async () => {
+    await ensurePdfJsWorkerHandlerLoaded();
     // External relative ESM import resolved at runtime from /pdfjs/pdf.min.mjs
     // (keeps pdf.min.mjs separate from process-worker.mjs).
     // @ts-expect-error -- runtime-served same-origin module in public/pdfjs/
@@ -91,6 +142,7 @@ function createBlobRangeOptions(pdfjs: PdfJsWorkerModuleLike, blob: Blob) {
       rangeChunkSize: WEB_PDF_BUDGET.rangeChunkBytes,
       verbosity: 0,
       enableXfa: false,
+      enableScripting: false,
       disableFontFace: true,
       useSystemFonts: false,
       useWasm: false,
@@ -109,14 +161,31 @@ function createBlobRangeOptions(pdfjs: PdfJsWorkerModuleLike, blob: Blob) {
 }
 
 function post(msg: PdfWorkerMessage): void {
-  workerScope.postMessage(msg);
+  rawPostMessage(msg);
 }
 
-workerScope.onmessage = (event: MessageEvent<PdfWorkerRequest>) => {
-  const data = event.data;
-  if (!data || typeof data !== 'object') {
+workerScope.onmessage = (event: MessageEvent<unknown>) => {
+  const parsed = parsePdfWorkerRequest(event.data);
+  if (!parsed.ok) {
+    const rawObj =
+      event.data && typeof event.data === 'object'
+        ? (event.data as Record<string, unknown>)
+        : null;
+    const rawJobId =
+      rawObj && typeof rawObj.jobId === 'string' && rawObj.jobId.length > 0
+        ? rawObj.jobId.slice(0, 160)
+        : 'unknown';
+    post({
+      protocolVersion: PDF_WORKER_PROTOCOL_VERSION,
+      type: 'ERROR',
+      jobId: rawJobId,
+      code: 'INVALID_REQUEST',
+      message: parsed.error,
+    });
     return;
   }
+
+  const data = parsed.data;
 
   if (data.type === 'CANCEL') {
     const controller = activeJobs.get(data.jobId);
@@ -124,7 +193,14 @@ workerScope.onmessage = (event: MessageEvent<PdfWorkerRequest>) => {
     return;
   }
 
-  if (data.type !== 'START') {
+  if (activeJobs.size > 0) {
+    post({
+      protocolVersion: PDF_WORKER_PROTOCOL_VERSION,
+      type: 'ERROR',
+      jobId: data.jobId,
+      code: 'WORKER_BUSY',
+      message: 'PDF processing worker is already running another job.',
+    });
     return;
   }
 
@@ -135,7 +211,12 @@ workerScope.onmessage = (event: MessageEvent<PdfWorkerRequest>) => {
     try {
       const pdfjs = await loadPdfJsInWorker();
       if (controller.signal.aborted) {
-        post({ type: 'CANCELED', jobId: data.jobId, reason: 'Conversion canceled.' });
+        post({
+          protocolVersion: PDF_WORKER_PROTOCOL_VERSION,
+          type: 'CANCELED',
+          jobId: data.jobId,
+          reason: 'Conversion canceled.',
+        });
         return;
       }
 
@@ -148,13 +229,17 @@ workerScope.onmessage = (event: MessageEvent<PdfWorkerRequest>) => {
         abortRange: range.abortRange,
         maxPages: data.maxPages,
         maxTextItemsPerPage: data.maxTextItemsPerPage,
+        maxTotalTextItems: data.maxTotalTextItems,
+        maxCharsPerPage: data.maxCharsPerPage,
         maxExtractedChars: data.maxExtractedChars,
         maxSlides: data.maxSlides,
+        maxAggregateSlidesBytes: data.maxAggregateSlidesBytes,
         renderTimeoutMs: data.renderTimeoutMs,
         totalProcessingTimeoutMs: data.totalProcessingTimeoutMs,
         signal: controller.signal,
         onProgress: (page, total) => {
           post({
+            protocolVersion: PDF_WORKER_PROTOCOL_VERSION,
             type: 'PROGRESS',
             jobId: data.jobId,
             page,
@@ -166,29 +251,49 @@ workerScope.onmessage = (event: MessageEvent<PdfWorkerRequest>) => {
 
       if (!result.ok) {
         if (result.canceled) {
-          post({ type: 'CANCELED', jobId: data.jobId, reason: result.reason });
+          post({
+            protocolVersion: PDF_WORKER_PROTOCOL_VERSION,
+            type: 'CANCELED',
+            jobId: data.jobId,
+            reason: result.reason,
+          });
         } else {
-          post({ type: 'ERROR', jobId: data.jobId, message: result.reason });
+          post({
+            protocolVersion: PDF_WORKER_PROTOCOL_VERSION,
+            type: 'ERROR',
+            jobId: data.jobId,
+            code: result.errorCode ?? 'PARSE_ERROR',
+            message: result.reason,
+          });
         }
         return;
       }
 
       post({
+        protocolVersion: PDF_WORKER_PROTOCOL_VERSION,
         type: 'COMPLETE',
         jobId: data.jobId,
         pageCount: result.pageCount,
         truncated: result.truncated,
-        truncationReason: result.truncationReason,
+        ...(result.truncationKind ? { truncationKind: result.truncationKind } : {}),
+        ...(result.truncationReason ? { truncationReason: result.truncationReason } : {}),
         slides: result.slides,
       });
     } catch (err: unknown) {
       if (controller.signal.aborted) {
-        post({ type: 'CANCELED', jobId: data.jobId, reason: 'Conversion canceled.' });
+        post({
+          protocolVersion: PDF_WORKER_PROTOCOL_VERSION,
+          type: 'CANCELED',
+          jobId: data.jobId,
+          reason: 'Conversion canceled.',
+        });
         return;
       }
       post({
+        protocolVersion: PDF_WORKER_PROTOCOL_VERSION,
         type: 'ERROR',
         jobId: data.jobId,
+        code: 'WORKER_CRASH',
         message: err instanceof Error ? err.message : 'PDF worker failed unexpectedly.',
       });
     } finally {

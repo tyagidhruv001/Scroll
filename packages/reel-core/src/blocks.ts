@@ -14,10 +14,46 @@ import type {
   TocBlock,
 } from './types';
 
-function makeSourceMeta(sourcePage: number | undefined, blockIndex: number) {
-  return sourcePage !== undefined
-    ? { id: `${sourcePage}:${blockIndex}`, sourcePage, sourceBlockIndex: blockIndex }
-    : { sourceBlockIndex: blockIndex };
+function makeSourceMeta(
+  sourcePage: number | undefined,
+  blockIndex: number,
+  raw?: RawTextBlock,
+  documentId?: string,
+) {
+  const bounds =
+    raw &&
+    Number.isFinite(raw.x) &&
+    Number.isFinite(raw.y) &&
+    Number.isFinite(raw.width) &&
+    Number.isFinite(raw.height)
+      ? {
+          x: Math.round(raw.x * 100) / 100,
+          y: Math.round(raw.y * 100) / 100,
+          width: Math.max(0, Math.round(raw.width * 100) / 100),
+          height: Math.max(0, Math.round(raw.height * 100) / 100),
+        }
+      : undefined;
+  const id =
+    sourcePage !== undefined
+      ? documentId
+        ? `${documentId}:e1:p${sourcePage}:b${blockIndex}`
+        : `${sourcePage}:${blockIndex}`
+      : undefined;
+  return {
+    ...(id ? { id } : {}),
+    ...(sourcePage !== undefined ? { sourcePage } : {}),
+    sourceBlockIndex: blockIndex,
+    ...(bounds ? { bounds } : {}),
+  };
+}
+
+function copyBlockMeta(block: ContentBlock) {
+  return {
+    ...(block.id ? { id: block.id } : {}),
+    ...(block.sourcePage !== undefined ? { sourcePage: block.sourcePage } : {}),
+    ...(block.sourceBlockIndex !== undefined ? { sourceBlockIndex: block.sourceBlockIndex } : {}),
+    ...(block.bounds ? { bounds: block.bounds } : {}),
+  };
 }
 
 function parseDelimitedRow(line: string): TableRow {
@@ -36,6 +72,7 @@ function tryReconstructGeometricTable(
   rawBlocks: readonly RawTextBlock[],
   startIndex: number,
   sourcePage: number | undefined,
+  documentId?: string,
 ): { block: TableBlock; consumed: number } | null {
   const rowGroups: Array<{ y: number; cells: RawTextBlock[] }> = [];
   let cursor = startIndex;
@@ -126,7 +163,7 @@ function tryReconstructGeometricTable(
     tableConfidence: 'low',
     uncertain: true,
     blockIndex: startIndex,
-    ...makeSourceMeta(sourcePage, startIndex),
+    ...makeSourceMeta(sourcePage, startIndex, rawBlocks[startIndex], documentId),
   };
   return { block, consumed: cursor - startIndex };
 }
@@ -212,6 +249,7 @@ export function buildContentBlocks(
   medianFontSize: number,
   fixHyphens: boolean,
   sourcePage?: number,
+  documentId?: string,
 ): ContentBlock[] {
   const blocks: ContentBlock[] = [];
   let prevRawY = Number.NaN;
@@ -253,14 +291,14 @@ export function buildContentBlocks(
         tableConfidence: colCounts.size === 1 ? 'high' : 'low',
         uncertain: colCounts.size > 1,
         blockIndex,
-        ...makeSourceMeta(sourcePage, blockIndex),
+        ...makeSourceMeta(sourcePage, blockIndex, raw, documentId),
       });
       continue;
     }
 
     // Attempt geometric table detection on undelimited row/column cells (skip TOC rows).
     if (!isStrongTocEntry(cleaned) && !isCandidateTocEntry(cleaned)) {
-      const geoTable = tryReconstructGeometricTable(rawBlocks, blockIndex, sourcePage);
+      const geoTable = tryReconstructGeometricTable(rawBlocks, blockIndex, sourcePage, documentId);
       if (geoTable) {
         blocks.push(geoTable.block);
         blockIndex += geoTable.consumed - 1;
@@ -295,7 +333,7 @@ export function buildContentBlocks(
           ordered,
           items,
           blockIndex,
-          ...makeSourceMeta(sourcePage, blockIndex),
+          ...makeSourceMeta(sourcePage, blockIndex, raw, documentId),
         });
       }
       continue;
@@ -318,7 +356,7 @@ export function buildContentBlocks(
           type: 'toc',
           entries: [entry],
           blockIndex,
-          ...makeSourceMeta(sourcePage, blockIndex),
+          ...makeSourceMeta(sourcePage, blockIndex, raw, documentId),
         });
       }
       continue;
@@ -338,7 +376,7 @@ export function buildContentBlocks(
         isChapter,
         fontSize: raw.fontSize,
         blockIndex,
-        ...makeSourceMeta(sourcePage, blockIndex),
+        ...makeSourceMeta(sourcePage, blockIndex, raw, documentId),
       });
       continue;
     }
@@ -354,7 +392,7 @@ export function buildContentBlocks(
           type: 'toc',
           entries,
           blockIndex,
-          ...makeSourceMeta(sourcePage, blockIndex),
+          ...makeSourceMeta(sourcePage, blockIndex, raw, documentId),
         });
       }
       continue;
@@ -379,7 +417,7 @@ export function buildContentBlocks(
           type: 'toc',
           entries: [normalizeDotLeaders(prevBlock.text), entry],
           blockIndex: prevBlock.blockIndex,
-          ...makeSourceMeta(sourcePage, prevBlock.blockIndex),
+          ...makeSourceMeta(sourcePage, prevBlock.blockIndex, raw, documentId),
         };
         continue;
       }
@@ -390,7 +428,7 @@ export function buildContentBlocks(
         type: 'equation',
         text: normalized,
         blockIndex,
-        ...makeSourceMeta(sourcePage, blockIndex),
+        ...makeSourceMeta(sourcePage, blockIndex, raw, documentId),
       });
       continue;
     }
@@ -401,7 +439,7 @@ export function buildContentBlocks(
         type: 'quote',
         text,
         blockIndex,
-        ...makeSourceMeta(sourcePage, blockIndex),
+        ...makeSourceMeta(sourcePage, blockIndex, raw, documentId),
       });
       continue;
     }
@@ -410,7 +448,7 @@ export function buildContentBlocks(
       type: 'paragraph',
       text: normalized,
       blockIndex,
-      ...makeSourceMeta(sourcePage, blockIndex),
+      ...makeSourceMeta(sourcePage, blockIndex, raw, documentId),
     });
   }
 
@@ -521,14 +559,14 @@ export function splitOversizedBlock(block: ContentBlock, maxChars: number): Cont
     for (const item of block.items) {
       const itemLen = item.length + 4;
       if (currentLen + itemLen > maxChars && currentItems.length > 0) {
-        out.push({ type: 'list', ordered: block.ordered, items: currentItems, blockIndex: block.blockIndex });
+        out.push({ ...copyBlockMeta(block), type: 'list', ordered: block.ordered, items: currentItems, blockIndex: block.blockIndex });
         currentItems = [];
         currentLen = 0;
       }
       if (item.length > maxChars) {
         const parts = splitLongText(item, maxChars - 4);
         for (const p of parts) {
-          out.push({ type: 'list', ordered: block.ordered, items: [p], blockIndex: block.blockIndex });
+          out.push({ ...copyBlockMeta(block), type: 'list', ordered: block.ordered, items: [p], blockIndex: block.blockIndex });
         }
       } else {
         currentItems.push(item);
@@ -536,26 +574,47 @@ export function splitOversizedBlock(block: ContentBlock, maxChars: number): Cont
       }
     }
     if (currentItems.length > 0) {
-      out.push({ type: 'list', ordered: block.ordered, items: currentItems, blockIndex: block.blockIndex });
+      out.push({ ...copyBlockMeta(block), type: 'list', ordered: block.ordered, items: currentItems, blockIndex: block.blockIndex });
     }
     return out;
   }
 
   if (block.type === 'table') {
     const out: ContentBlock[] = [];
+    const hasAlignedRows = Boolean(block.tableRows && block.tableRows.length === block.rows.length);
     let rows: string[] = [];
+    let tableRows: TableRow[] = [];
     let len = 0;
-    for (const row of block.rows) {
+    for (let i = 0; i < block.rows.length; i += 1) {
+      const row = block.rows[i]!;
       if (len + row.length + 1 > maxChars && rows.length > 0) {
-        out.push({ type: 'table', rows, blockIndex: block.blockIndex });
+        out.push({
+          ...copyBlockMeta(block),
+          type: 'table',
+          rows,
+          ...(hasAlignedRows ? { tableRows } : {}),
+          ...(block.tableConfidence ? { tableConfidence: block.tableConfidence } : {}),
+          ...(block.uncertain !== undefined ? { uncertain: block.uncertain } : {}),
+          blockIndex: block.blockIndex,
+        });
         rows = [];
+        tableRows = [];
         len = 0;
       }
       rows.push(row);
+      if (hasAlignedRows) tableRows.push(block.tableRows![i]!);
       len += row.length + 1;
     }
     if (rows.length > 0) {
-      out.push({ type: 'table', rows, blockIndex: block.blockIndex });
+      out.push({
+        ...copyBlockMeta(block),
+        type: 'table',
+        rows,
+        ...(hasAlignedRows ? { tableRows } : {}),
+        ...(block.tableConfidence ? { tableConfidence: block.tableConfidence } : {}),
+        ...(block.uncertain !== undefined ? { uncertain: block.uncertain } : {}),
+        blockIndex: block.blockIndex,
+      });
     }
     return out;
   }
@@ -567,14 +626,14 @@ export function splitOversizedBlock(block: ContentBlock, maxChars: number): Cont
     for (const entry of block.entries) {
       const sep = entries.length > 0 ? 1 : 0;
       if (len + sep + entry.length > maxChars && entries.length > 0) {
-        out.push({ type: 'toc', entries, blockIndex: block.blockIndex });
+        out.push({ ...copyBlockMeta(block), type: 'toc', entries, blockIndex: block.blockIndex });
         entries = [];
         len = 0;
       }
       if (entry.length > maxChars) {
         const parts = splitLongText(entry, maxChars);
         for (const p of parts) {
-          out.push({ type: 'toc', entries: [p], blockIndex: block.blockIndex });
+          out.push({ ...copyBlockMeta(block), type: 'toc', entries: [p], blockIndex: block.blockIndex });
         }
       } else {
         entries.push(entry);
@@ -582,7 +641,7 @@ export function splitOversizedBlock(block: ContentBlock, maxChars: number): Cont
       }
     }
     if (entries.length > 0) {
-      out.push({ type: 'toc', entries, blockIndex: block.blockIndex });
+      out.push({ ...copyBlockMeta(block), type: 'toc', entries, blockIndex: block.blockIndex });
     }
     return out;
   }

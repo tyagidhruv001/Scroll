@@ -6,6 +6,7 @@ import {
   toDisplayTitleCase,
 } from './text';
 import type {
+  BlockSourceMeta,
   ContentBlock,
   ReelSlideAnchor,
   ReelSlideKind,
@@ -42,7 +43,7 @@ export interface RepaginatedSlide<T extends PaginatableSlide = PaginatableSlide>
   sourceSlideIds: string[];
 }
 
-type BodySegment =
+type BodySegment = (
   | { kind: 'heading'; text: string; level: 2 | 3 }
   | { kind: 'quote'; text: string }
   | { kind: 'list'; ordered: boolean; items: string[] }
@@ -56,7 +57,8 @@ type BodySegment =
   | { kind: 'equation'; text: string }
   | { kind: 'mono'; lines: string[] }
   | { kind: 'compact'; lines: string[] }
-  | { kind: 'paragraph'; text: string };
+  | { kind: 'paragraph'; text: string }
+) & { meta?: BlockSourceMeta };
 
 const BLOCK_GAP_LINES = 0.45;
 const LIST_ITEM_GAP_LINES = 0.18;
@@ -109,6 +111,12 @@ function segmentsFromStructuredBlocks(
   let skippedTop = false;
 
   for (const block of blocks) {
+    const meta: BlockSourceMeta = {
+      ...(block.id ? { id: block.id } : {}),
+      ...(block.sourcePage !== undefined ? { sourcePage: block.sourcePage } : {}),
+      ...(block.sourceBlockIndex !== undefined ? { sourceBlockIndex: block.sourceBlockIndex } : {}),
+      ...(block.bounds ? { bounds: block.bounds } : {}),
+    };
     switch (block.type) {
       case 'heading':
         if (!skippedTop && skipTopHeadingText && block.text === skipTopHeadingText) {
@@ -119,10 +127,11 @@ function segmentsFromStructuredBlocks(
           kind: 'heading',
           text: normalizeUnicodeHyphens(block.text),
           level: block.level === 3 ? 3 : 2,
+          meta,
         });
         break;
       case 'quote':
-        out.push({ kind: 'quote', text: normalizeUnicodeHyphens(block.text) });
+        out.push({ kind: 'quote', text: normalizeUnicodeHyphens(block.text), meta });
         break;
       case 'list':
         out.push({
@@ -133,6 +142,7 @@ function segmentsFromStructuredBlocks(
               ? `${idx + 1}. ${normalizeUnicodeHyphens(item)}`
               : `• ${normalizeUnicodeHyphens(item)}`,
           ),
+          meta,
         });
         break;
       case 'table':
@@ -144,19 +154,21 @@ function segmentsFromStructuredBlocks(
           })),
           tableConfidence: block.tableConfidence,
           uncertain: block.uncertain,
+          meta,
         });
         break;
       case 'equation':
-        out.push({ kind: 'equation', text: normalizeUnicodeHyphens(block.text) });
+        out.push({ kind: 'equation', text: normalizeUnicodeHyphens(block.text), meta });
         break;
       case 'toc':
         out.push({
           kind: 'compact',
           lines: block.entries.map((e) => normalizeUnicodeHyphens(e)),
+          meta,
         });
         break;
       case 'paragraph':
-        out.push({ kind: 'paragraph', text: normalizeUnicodeHyphens(block.text) });
+        out.push({ kind: 'paragraph', text: normalizeUnicodeHyphens(block.text), meta });
         break;
       case 'image':
         break;
@@ -242,81 +254,72 @@ function formatSegment(seg: BodySegment): string {
 function segmentToContentBlock(
   seg: BodySegment,
   blockIndex: number,
-  sourcePage: number,
+  fallbackSourcePage: number,
 ): ContentBlock {
+  const sharedMeta = {
+    ...(seg.meta?.id ? { id: seg.meta.id } : {}),
+    sourcePage: seg.meta?.sourcePage ?? fallbackSourcePage,
+    sourceBlockIndex: seg.meta?.sourceBlockIndex ?? blockIndex,
+    ...(seg.meta?.bounds ? { bounds: seg.meta.bounds } : {}),
+    blockIndex,
+  };
   switch (seg.kind) {
     case 'heading':
       return {
+        ...sharedMeta,
         type: 'heading',
         text: seg.text,
         level: seg.level,
         isChapter: false,
         fontSize: seg.level === 2 ? 18 : 15,
-        sourcePage,
-        sourceBlockIndex: blockIndex,
-        blockIndex,
       };
     case 'quote':
       return {
+        ...sharedMeta,
         type: 'quote',
         text: seg.text,
-        sourcePage,
-        sourceBlockIndex: blockIndex,
-        blockIndex,
       };
     case 'list':
       return {
+        ...sharedMeta,
         type: 'list',
         ordered: seg.ordered,
         items: seg.items.map((item) => item.replace(/^(?:• |\d+\.\s*)/, '').trim()),
-        sourcePage,
-        sourceBlockIndex: blockIndex,
-        blockIndex,
       };
     case 'table':
       return {
+        ...sharedMeta,
         type: 'table',
         rows: seg.lines,
         ...(seg.tableRows ? { tableRows: seg.tableRows } : {}),
         ...(seg.tableConfidence ? { tableConfidence: seg.tableConfidence } : {}),
         ...(seg.uncertain !== undefined ? { uncertain: seg.uncertain } : {}),
-        sourcePage,
-        sourceBlockIndex: blockIndex,
-        blockIndex,
       };
     case 'equation':
       return {
+        ...sharedMeta,
         type: 'equation',
         text: seg.text,
-        sourcePage,
-        sourceBlockIndex: blockIndex,
-        blockIndex,
       };
     case 'mono':
       return {
+        ...sharedMeta,
         type: 'table',
         rows: seg.lines,
         tableConfidence: 'low',
         uncertain: true,
-        sourcePage,
-        sourceBlockIndex: blockIndex,
-        blockIndex,
       };
     case 'compact':
       return {
+        ...sharedMeta,
         type: 'toc',
         entries: seg.lines,
-        sourcePage,
-        sourceBlockIndex: blockIndex,
-        blockIndex,
       };
     case 'paragraph':
       return {
+        ...sharedMeta,
         type: 'paragraph',
         text: seg.text,
-        sourcePage,
-        sourceBlockIndex: blockIndex,
-        blockIndex,
       };
   }
 }
@@ -566,7 +569,7 @@ export function repaginateSlidesForViewport<T extends PaginatableSlide>(
             0,
           );
         } else {
-          const added: BodySegment = { kind: 'compact', lines: head };
+          const added: BodySegment = { kind: 'compact', lines: head, meta: seg.meta };
           curUsedLines +=
             (curSegments.length > 0 ? BLOCK_GAP_LINES : 0) + estimateSegmentLines(added, cpl);
           curSegments.push(added);
@@ -603,8 +606,8 @@ export function repaginateSlidesForViewport<T extends PaginatableSlide>(
         const room = maxLines - curUsedLines - gap;
         const segForEstimate: BodySegment =
           seg.kind === 'quote'
-            ? { kind: 'quote', text: remainingText }
-            : { kind: 'paragraph', text: remainingText };
+            ? { kind: 'quote', text: remainingText, meta: seg.meta }
+            : { kind: 'paragraph', text: remainingText, meta: seg.meta };
         const needed = estimateSegmentLines(segForEstimate, cpl);
 
         if (needed <= room) {
@@ -641,8 +644,8 @@ export function repaginateSlidesForViewport<T extends PaginatableSlide>(
         trackSource(source, sourceIndex);
         const pieceSeg: BodySegment =
           seg.kind === 'quote'
-            ? { kind: 'quote', text: head }
-            : { kind: 'paragraph', text: head };
+            ? { kind: 'quote', text: head, meta: seg.meta }
+            : { kind: 'paragraph', text: head, meta: seg.meta };
         curSegments.push(pieceSeg);
         curUsedLines += gap + estimateSegmentLines(pieceSeg, cpl);
         remainingText = rest;
@@ -717,9 +720,9 @@ export function repaginateSlidesForViewport<T extends PaginatableSlide>(
         trackSource(source, sourceIndex);
         const pieceSeg: BodySegment =
           seg.kind === 'list'
-            ? { kind: 'list', ordered: seg.ordered, items: head }
+            ? { kind: 'list', ordered: seg.ordered, items: head, meta: seg.meta }
             : seg.kind === 'compact'
-              ? { kind: 'compact', lines: head }
+              ? { kind: 'compact', lines: head, meta: seg.meta }
               : seg.kind === 'table'
                 ? {
                     kind: 'table',
@@ -727,8 +730,9 @@ export function repaginateSlidesForViewport<T extends PaginatableSlide>(
                     ...(headRows ? { tableRows: headRows } : {}),
                     ...(seg.tableConfidence ? { tableConfidence: seg.tableConfidence } : {}),
                     ...(seg.uncertain !== undefined ? { uncertain: seg.uncertain } : {}),
+                    meta: seg.meta,
                   }
-                : { kind: 'mono', lines: head };
+                : { kind: 'mono', lines: head, meta: seg.meta };
         curSegments.push(pieceSeg);
         curUsedLines += gap + estimateSegmentLines(pieceSeg, cpl);
         remainingLines = rest;
@@ -828,7 +832,7 @@ export function repaginateSlidesForViewport<T extends PaginatableSlide>(
         curSegments.pop();
         const prevGap = curSegments.length > 0 ? BLOCK_GAP_LINES : 0;
         curUsedLines = Math.max(0, curUsedLines - estimateSegmentLines(lastSeg, cpl) - prevGap);
-        pushSegment({ kind: 'paragraph', text: mergedText }, source, i);
+        pushSegment({ kind: 'paragraph', text: mergedText, meta: lastSeg.meta }, source, i);
         startIdx = 1;
       }
     }

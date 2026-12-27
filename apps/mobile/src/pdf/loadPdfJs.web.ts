@@ -115,6 +115,7 @@ export function createRangeDocumentOptions(
       rangeChunkSize: WEB_PDF_BUDGET.rangeChunkBytes,
       verbosity: 0,
       enableXfa: false,
+      enableScripting: false,
       disableFontFace: true,
       useSystemFonts: false,
       useWasm: false,

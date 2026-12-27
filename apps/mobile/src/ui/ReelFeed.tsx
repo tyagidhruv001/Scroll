@@ -19,6 +19,7 @@ import {
   buildAnchorFromDisplayItem,
   resolveDisplayIndexByAnchor,
   type DisplaySlideItem,
+  type DocumentRevision,
   type ReadingPositionAnchor,
 } from '../reader/pagination/paginationEngine';
 import type { SearchResultItem } from '../search/searchSlides';
@@ -35,6 +36,7 @@ import { syncWebThemeSurface } from './webTheme';
 
 interface ReelFeedProps {
   items: readonly FeedSlideItem[];
+  documentRevision?: DocumentRevision;
   initialIndex?: number;
   activeTitle: string;
   activeSubtitle?: string;
@@ -51,6 +53,7 @@ interface ReelFeedProps {
  */
 export function ReelFeed({
   items,
+  documentRevision,
   initialIndex = 0,
   activeTitle,
   activeSubtitle = 'Active PDF',
@@ -99,31 +102,47 @@ export function ReelFeed({
     }, 1400);
   }, []);
 
-  const refreshAnnotations = useCallback(async () => {
-    const [bms, hls, notes] = await Promise.all([
-      scrollRepository.listBookmarks(),
-      scrollRepository.listHighlights(),
-      scrollRepository.listNotes(),
-    ]);
-    setBookmarkedIds(new Set(bms.map((b) => b.slideId)));
-    setLikedIds(new Set(hls.map((h) => h.slideId)));
-    setNotesBySlideId(new Map(notes.map((n) => [n.slideId, n])));
-  }, []);
+  const refreshAnnotations = useCallback(async (isCancelled?: () => boolean) => {
+    try {
+      const [bms, hls, notes] = await Promise.all([
+        scrollRepository.listBookmarks(),
+        scrollRepository.listHighlights(),
+        scrollRepository.listNotes(),
+      ]);
+      if (isCancelled?.()) return;
+      setBookmarkedIds(new Set(bms.map((b) => b.slideId)));
+      setLikedIds(new Set(hls.map((h) => h.slideId)));
+      setNotesBySlideId(new Map(notes.map((n) => [n.slideId, n])));
+    } catch {
+      if (!isCancelled?.()) {
+        showToast('Could not load saved marks');
+      }
+    }
+  }, [showToast]);
 
   useEffect(() => {
-    void refreshAnnotations();
+    let cancelled = false;
+    void refreshAnnotations(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
   }, [refreshAnnotations, savedRevision]);
 
   useEffect(() => {
     if (!searchOpen) return;
     let cancelled = false;
-    void scrollRepository.listAllFeedSlides().then((all) => {
-      if (!cancelled) setAllLibraryItems(all);
-    });
+    void scrollRepository
+      .listAllFeedSlides()
+      .then((all) => {
+        if (!cancelled) setAllLibraryItems(all);
+      })
+      .catch(() => {
+        if (!cancelled) showToast('Search index unavailable');
+      });
     return () => {
       cancelled = true;
     };
-  }, [searchOpen]);
+  }, [searchOpen, showToast]);
 
   useEffect(() => {
     return () => {
@@ -148,6 +167,7 @@ export function ReelFeed({
     handleViewportLayout,
   } = useReaderPagination({
     items,
+    documentRevision,
     initialIndex,
     windowWidth: width,
     fontScale,
@@ -183,19 +203,23 @@ export function ReelFeed({
   const handleToggleLike = useCallback(
     async (display: DisplaySlideItem) => {
       const item = resolveToggleTarget(display, likedIds);
-      const active = await scrollRepository.toggleHighlight(
-        item.slide.anchor.documentId,
-        item.slide,
-        item.slideIndexInDoc,
-      );
-      setLikedIds((prev) => {
-        const next = new Set(prev);
-        if (active) next.add(item.slide.id);
-        else next.delete(item.slide.id);
-        return next;
-      });
-      uiState$.savedRevision.set((prev) => prev + 1);
-      showToast(active ? 'Marked insightful' : 'Removed like');
+      try {
+        const active = await scrollRepository.toggleHighlight(
+          item.slide.anchor.documentId,
+          item.slide,
+          item.slideIndexInDoc,
+        );
+        setLikedIds((prev) => {
+          const next = new Set(prev);
+          if (active) next.add(item.slide.id);
+          else next.delete(item.slide.id);
+          return next;
+        });
+        uiState$.savedRevision.set((prev) => prev + 1);
+        showToast(active ? 'Marked insightful' : 'Removed like');
+      } catch {
+        showToast('Could not update like');
+      }
     },
     [likedIds, resolveToggleTarget, showToast],
   );
@@ -208,19 +232,23 @@ export function ReelFeed({
         return;
       }
       const item = resolveToggleTarget(display, bookmarkedIds);
-      const active = await scrollRepository.toggleBookmark(
-        item.slide.anchor.documentId,
-        item.slide,
-        item.slideIndexInDoc,
-      );
-      setBookmarkedIds((prev) => {
-        const next = new Set(prev);
-        if (active) next.add(item.slide.id);
-        else next.delete(item.slide.id);
-        return next;
-      });
-      uiState$.savedRevision.set((prev) => prev + 1);
-      showToast(active ? 'Saved slide' : 'Removed bookmark');
+      try {
+        const active = await scrollRepository.toggleBookmark(
+          item.slide.anchor.documentId,
+          item.slide,
+          item.slideIndexInDoc,
+        );
+        setBookmarkedIds((prev) => {
+          const next = new Set(prev);
+          if (active) next.add(item.slide.id);
+          else next.delete(item.slide.id);
+          return next;
+        });
+        uiState$.savedRevision.set((prev) => prev + 1);
+        showToast(active ? 'Saved slide' : 'Removed bookmark');
+      } catch {
+        showToast('Could not save bookmark');
+      }
     },
     [bookmarkedIds, resolveToggleTarget, showToast],
   );
@@ -244,9 +272,13 @@ export function ReelFeed({
     uiState$.themeMode.set(next);
     applyReaderThemeMode(next);
     syncWebThemeSurface(next);
-    const prefs = await scrollRepository.getPrefs();
-    await scrollRepository.savePrefs({ ...prefs, themeMode: next });
-  }, []);
+    try {
+      const prefs = await scrollRepository.getPrefs();
+      await scrollRepository.savePrefs({ ...prefs, themeMode: next });
+    } catch {
+      showToast('Could not persist theme');
+    }
+  }, [showToast]);
 
   const {
     handleStep,
@@ -361,6 +393,7 @@ export function ReelFeed({
           slide={display.item.slide}
           docPageCount={display.item.docPageCount}
           height={viewportHeight}
+          viewportWidth={viewportWidth}
           fontScale={fontScale}
           density={density}
           showRightRail={showRightRail}
@@ -394,6 +427,7 @@ export function ReelFeed({
       notesBySlideId,
       showRightRail,
       viewportHeight,
+      viewportWidth,
     ],
   );
 
@@ -445,7 +479,7 @@ export function ReelFeed({
     [displayItems, handleJump, router],
   );
 
-  const webInitialNum = Math.min(displayItems.length, Math.max(20, (safeInitial ?? 0) + 6));
+  const webInitialNum = Math.min(displayItems.length, 6);
 
   return (
     <View style={styles.container}>
@@ -533,33 +567,41 @@ export function ReelFeed({
         }
         onSave={async (body) => {
           if (!currentNoteTarget) return;
-          const saved = await scrollRepository.upsertNote(
-            currentNoteTarget.slide.anchor.documentId,
-            currentNoteTarget.slide,
-            currentNoteTarget.slideIndexInDoc,
-            body,
-          );
-          setNotesBySlideId((prev) => {
-            const next = new Map(prev);
-            next.set(currentNoteTarget.slide.id, saved);
-            return next;
-          });
-          uiState$.savedRevision.set((prev) => prev + 1);
-          showToast('Note saved');
+          try {
+            const saved = await scrollRepository.upsertNote(
+              currentNoteTarget.slide.anchor.documentId,
+              currentNoteTarget.slide,
+              currentNoteTarget.slideIndexInDoc,
+              body,
+            );
+            setNotesBySlideId((prev) => {
+              const next = new Map(prev);
+              next.set(currentNoteTarget.slide.id, saved);
+              return next;
+            });
+            uiState$.savedRevision.set((prev) => prev + 1);
+            showToast('Note saved');
+          } catch {
+            showToast('Could not save note');
+          }
         }}
         onDelete={async () => {
           if (!currentNoteTarget) return;
-          await scrollRepository.deleteNote(
-            currentNoteTarget.slide.anchor.documentId,
-            currentNoteTarget.slide.id,
-          );
-          setNotesBySlideId((prev) => {
-            const next = new Map(prev);
-            next.delete(currentNoteTarget.slide.id);
-            return next;
-          });
-          uiState$.savedRevision.set((prev) => prev + 1);
-          showToast('Note deleted');
+          try {
+            await scrollRepository.deleteNote(
+              currentNoteTarget.slide.anchor.documentId,
+              currentNoteTarget.slide.id,
+            );
+            setNotesBySlideId((prev) => {
+              const next = new Map(prev);
+              next.delete(currentNoteTarget.slide.id);
+              return next;
+            });
+            uiState$.savedRevision.set((prev) => prev + 1);
+            showToast('Note deleted');
+          } catch {
+            showToast('Could not delete note');
+          }
         }}
         onClose={() => setNoteOpen(false)}
       />

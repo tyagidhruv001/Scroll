@@ -1,9 +1,72 @@
 const PWA_HEAD_ATTR = 'data-scroll-pwa';
 
-/**
- * Pure guard deciding whether `/sw.js` should be registered.
- * Skips dev servers (so Fast Refresh never serves stale bundles) and insecure non-local origins.
- */
+export interface PwaStatus {
+  supported: boolean;
+  registered: boolean;
+  updateAvailable: boolean;
+  lastError: string | null;
+}
+
+export interface OfflineCapabilities {
+  appShellCached: boolean;
+  convertedDocumentStored: boolean;
+  originalPdfStored: boolean;
+}
+
+let pwaStatus: PwaStatus = {
+  supported: false,
+  registered: false,
+  updateAvailable: false,
+  lastError: null,
+};
+let waitingWorker: ServiceWorker | null = null;
+const statusListeners = new Set<(status: PwaStatus) => void>();
+
+function emitStatus(): void {
+  const snapshot = { ...pwaStatus };
+  statusListeners.forEach((fn) => fn(snapshot));
+}
+
+export function getPwaStatus(): PwaStatus {
+  return { ...pwaStatus };
+}
+
+export function subscribePwaStatus(listener: (status: PwaStatus) => void): () => void {
+  statusListeners.add(listener);
+  listener({ ...pwaStatus });
+  return () => {
+    statusListeners.delete(listener);
+  };
+}
+
+export function applyPendingPwaUpdate(): boolean {
+  if (!waitingWorker) {
+    return false;
+  }
+  waitingWorker.postMessage({ type: 'SKIP_WAITING' });
+  return true;
+}
+
+export async function getOfflineCapabilities(params: {
+  convertedDocumentStored: boolean;
+  originalPdfStored: boolean;
+}): Promise<OfflineCapabilities> {
+  let appShellCached = false;
+  if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+    try {
+      const keys = await caches.keys();
+      appShellCached = keys.some((k) => k.startsWith('scroll-shell-'));
+    } catch {
+      appShellCached = false;
+    }
+  }
+  return {
+    appShellCached,
+    convertedDocumentStored: params.convertedDocumentStored,
+    originalPdfStored: params.originalPdfStored,
+  };
+}
+
 export function shouldRegisterServiceWorker(params: {
   isDev: boolean;
   protocol: string;
@@ -46,10 +109,25 @@ function ensureHeadMeta(name: string, content: string): void {
   document.head.appendChild(meta);
 }
 
-/**
- * Injects monochrome PWA manifest/icon metadata on Web and registers `/sw.js`
- * strictly in production builds on secure origins (or localhost).
- */
+function trackRegistration(reg: ServiceWorkerRegistration): void {
+  if (reg.waiting && navigator.serviceWorker.controller) {
+    waitingWorker = reg.waiting;
+    pwaStatus = { ...pwaStatus, updateAvailable: true };
+    emitStatus();
+  }
+  reg.addEventListener('updatefound', () => {
+    const installing = reg.installing;
+    if (!installing) return;
+    installing.addEventListener('statechange', () => {
+      if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+        waitingWorker = installing;
+        pwaStatus = { ...pwaStatus, updateAvailable: true };
+        emitStatus();
+      }
+    });
+  });
+}
+
 export function ensureWebPwa(): void {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return;
@@ -63,22 +141,52 @@ export function ensureWebPwa(): void {
   ensureHeadMeta('apple-mobile-web-app-status-bar-style', 'black');
   ensureHeadMeta('theme-color', '#000000');
 
+  const hasSw = typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
+  pwaStatus = { ...pwaStatus, supported: hasSw };
+
   const isDev = typeof __DEV__ !== 'undefined' && __DEV__;
   const shouldRegister = shouldRegisterServiceWorker({
     isDev,
     protocol: window.location.protocol,
     hostname: window.location.hostname,
-    hasServiceWorker: typeof navigator !== 'undefined' && 'serviceWorker' in navigator,
+    hasServiceWorker: hasSw,
   });
 
   if (!shouldRegister) {
+    emitStatus();
     return;
   }
 
   const doRegister = () => {
     void navigator.serviceWorker
       .register('/sw.js', { scope: '/' })
-      .catch(() => undefined);
+      .then((reg) => {
+        pwaStatus = { ...pwaStatus, registered: true, lastError: null };
+        trackRegistration(reg);
+        emitStatus();
+        if (navigator.serviceWorker.controller && typeof caches !== 'undefined') {
+          void caches
+            .keys()
+            .then((keys) => {
+              const latestShell = keys.filter((k) => k.startsWith('scroll-shell-')).pop();
+              if (latestShell && navigator.serviceWorker.controller) {
+                navigator.serviceWorker.controller.postMessage({
+                  type: 'CLIENT_VERSION',
+                  cacheName: latestShell,
+                });
+              }
+            })
+            .catch(() => undefined);
+        }
+      })
+      .catch((err: unknown) => {
+        pwaStatus = {
+          ...pwaStatus,
+          registered: false,
+          lastError: err instanceof Error ? err.message : 'Service worker registration failed.',
+        };
+        emitStatus();
+      });
   };
 
   if (document.readyState === 'complete') {

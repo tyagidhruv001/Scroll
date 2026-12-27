@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
+  Platform,
   Pressable,
   Text,
   TextInput,
@@ -12,12 +13,12 @@ import { useSelector } from '@legendapp/state/react';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import type { DocumentMeta, ReaderThemeMode, ReadingStats } from '@scroll/contracts';
 import { buildSampleLibrary } from '../src/content/sampleDeck';
-import { extractPdfToSlides } from '../src/pdf/extractPdf';
-import { getPdfBlob } from '../src/pdf/pdfBlobStore';
+import { retryDocumentImport } from '../src/import/retryImport';
 import { searchSlides } from '../src/search/searchSlides';
 import { createEmptyStats, getGoalProgressRatio } from '../src/stats/statsLogic';
 import { uiState$ } from '../src/state/uiState';
 import { scrollRepository } from '../src/storage/repository';
+import { clearCachedOriginalPdf } from '../src/storage/webControls';
 import type { FeedSlideItem } from '../src/storage/types';
 import { BottomNav } from '../src/ui/BottomNav';
 import { Icon } from '../src/ui/Icon';
@@ -58,6 +59,7 @@ export default function LibraryScreen() {
   const [sortMode, setSortMode] = useState<SortMode>('recent');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const retryingRef = useRef(false);
 
   const libraryRevision = useSelector(uiState$.libraryRevision);
   const savedRevision = useSelector(uiState$.savedRevision);
@@ -149,59 +151,36 @@ export default function LibraryScreen() {
     uiState$.libraryRevision.set((prev) => prev + 1);
   }, []);
 
+  const handleClearOriginalPdf = useCallback(async (id: string) => {
+    const res = await clearCachedOriginalPdf(id);
+    if (!res.ok && res.message) {
+      uiState$.importError.set(res.message);
+    }
+    uiState$.libraryRevision.set((prev) => prev + 1);
+  }, []);
+
   const handleRetryDoc = useCallback(
     async (doc: DocumentMeta) => {
+      if (retryingRef.current) return;
+      retryingRef.current = true;
       setRetryingId(doc.id);
       try {
-        const blob = await getPdfBlob(doc.id);
-        if (!blob) {
+        const result = await retryDocumentImport(doc);
+        if (result.status === 'missing_blob') {
           router.push('/convert');
           return;
         }
-        const parsingDoc: DocumentMeta = {
-          ...doc,
-          status: 'parsing',
-          errorMessage: undefined,
-          updatedAt: new Date().toISOString(),
-        };
-        await scrollRepository.upsertDocument(parsingDoc);
-        uiState$.libraryRevision.set((prev) => prev + 1);
-
-        const extracted = await extractPdfToSlides({
-          documentId: doc.id,
-          file: blob,
-        });
-        if (!extracted.ok) {
-          await scrollRepository.upsertDocument({
-            ...parsingDoc,
-            status: 'error',
-            errorMessage: extracted.reason.slice(0, 500),
-            updatedAt: new Date().toISOString(),
-          });
-        } else {
-          await scrollRepository.replaceSlides(doc.id, extracted.slides);
-          await scrollRepository.upsertDocument({
-            ...parsingDoc,
-            status: 'ready',
-            pageCount: extracted.pageCount,
-            slideCount: extracted.slides.length,
-            errorMessage: undefined,
-            updatedAt: new Date().toISOString(),
-          });
+        if (result.status === 'error') {
+          uiState$.importError.set(result.message);
         }
         uiState$.libraryRevision.set((prev) => prev + 1);
       } catch (err: unknown) {
-        const reason = err instanceof Error ? err.message : 'Retry failed.';
-        await scrollRepository
-          .upsertDocument({
-            ...doc,
-            status: 'error',
-            errorMessage: reason.slice(0, 500),
-            updatedAt: new Date().toISOString(),
-          })
-          .catch(() => undefined);
+        uiState$.importError.set(
+          err instanceof Error ? err.message : 'Retry failed.',
+        );
         uiState$.libraryRevision.set((prev) => prev + 1);
       } finally {
+        retryingRef.current = false;
         setRetryingId(null);
       }
     },
@@ -303,6 +282,17 @@ export default function LibraryScreen() {
                     <Text style={styles.btnPrimarySmText}>Retry</Text>
                   </Pressable>
                 ) : null}
+                {Platform.OS === 'web' && item.originalPdfAvailable && !isError && !isParsing ? (
+                  <Pressable
+                    onPress={() => void handleClearOriginalPdf(item.id)}
+                    style={({ hovered }) => [
+                      styles.btnOutlineSm,
+                      hovered && styles.btnOutlineHover,
+                    ]}
+                  >
+                    <Text style={styles.btnOutlineSmText}>Clear PDF</Text>
+                  </Pressable>
+                ) : null}
                 <Pressable
                   onPress={() => setConfirmDeleteId(item.id)}
                   style={({ hovered }) => [
@@ -318,7 +308,7 @@ export default function LibraryScreen() {
         </View>
       );
     },
-    [confirmDeleteId, handleDelete, handleRetryDoc, numCols, retryingId, router],
+    [confirmDeleteId, handleClearOriginalPdf, handleDelete, handleRetryDoc, numCols, retryingId, router],
   );
 
   const listHeader = (

@@ -13,12 +13,21 @@ export const SLIDE_WRITE_CHUNK_SIZE = 100;
 
 export type ImportJobStatus =
   | 'queued'
+  | 'validating'
   | 'hashing'
   | 'parsing'
+  | 'extracting'
+  | 'generating'
   | 'persisting'
   | 'completed'
   | 'failed'
-  | 'canceled';
+  | 'canceled'
+  | 'cancelled';
+
+export interface ImportJobError {
+  code: string;
+  message: string;
+}
 
 export interface ImportJob {
   id: string;
@@ -26,8 +35,13 @@ export interface ImportJob {
   status: ImportJobStatus;
   processedPages: number;
   totalPages: number;
+  progress?: number;
+  currentPage?: number;
+  startedAt?: number;
   generation?: number;
+  generationId?: string;
   errorMessage?: string;
+  error?: ImportJobError;
   createdAt: string;
   updatedAt: string;
 }
@@ -110,14 +124,40 @@ export function chunkItems<T>(
 export function isActiveImportStatus(status: ImportJobStatus): boolean {
   return (
     status === 'queued' ||
+    status === 'validating' ||
     status === 'hashing' ||
     status === 'parsing' ||
+    status === 'extracting' ||
+    status === 'generating' ||
     status === 'persisting'
   );
 }
 
-export function deriveImportJobId(documentId: string, nowMs = Date.now()): string {
-  return `job_${documentId}_${nowMs}`;
+let fallbackGenSeq = 0;
+
+/**
+ * Generates a collision-resistant generation identifier (never bare `Date.now()`).
+ */
+export function createGenerationId(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === 'function') {
+    return `gen_${c.randomUUID()}`;
+  }
+  if (c && typeof c.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    c.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `gen_${hex}`;
+  }
+  fallbackGenSeq += 1;
+  return `gen_${Date.now().toString(36)}_${fallbackGenSeq.toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function deriveImportJobId(
+  documentId: string,
+  suffix: string | number = Date.now(),
+): string {
+  return `job_${documentId}_${suffix}`;
 }
 
 export function deriveDocumentId(sha256: string): string {

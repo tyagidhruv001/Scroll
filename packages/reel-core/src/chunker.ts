@@ -208,7 +208,7 @@ function pushBlockPiece(
       if (state.pendingChars + 1 + entry.length > config.maxChars && state.pendingBlocks.length > 0) {
         flushPending(state, config, out);
         startAnchorIfEmpty(state, pageIndex, piece.blockIndex);
-        state.pendingBlocks.push({ type: 'toc', entries: [entry], blockIndex: piece.blockIndex });
+        state.pendingBlocks.push({ ...(piece.id ? { id: piece.id } : {}), ...(piece.sourcePage !== undefined ? { sourcePage: piece.sourcePage } : {}), ...(piece.sourceBlockIndex !== undefined ? { sourceBlockIndex: piece.sourceBlockIndex } : {}), ...(piece.bounds ? { bounds: piece.bounds } : {}), type: 'toc', entries: [entry], blockIndex: piece.blockIndex });
         state.pendingChars = entry.length;
       } else {
         const tail = state.pendingBlocks[state.pendingBlocks.length - 1];
@@ -216,7 +216,7 @@ function pushBlockPiece(
           tail.entries.push(entry);
           state.pendingChars += 1 + entry.length;
         } else {
-          state.pendingBlocks.push({ type: 'toc', entries: [entry], blockIndex: piece.blockIndex });
+          state.pendingBlocks.push({ ...(piece.id ? { id: piece.id } : {}), ...(piece.sourcePage !== undefined ? { sourcePage: piece.sourcePage } : {}), ...(piece.sourceBlockIndex !== undefined ? { sourceBlockIndex: piece.sourceBlockIndex } : {}), ...(piece.bounds ? { bounds: piece.bounds } : {}), type: 'toc', entries: [entry], blockIndex: piece.blockIndex });
           state.pendingChars =
             (state.pendingBlocks.length > 1 ? state.pendingChars + 2 : 0) + entry.length;
         }
@@ -306,7 +306,8 @@ function processPageBlocks(
     ) {
       return true;
     }
-    const yRatio = page.height > 0 ? block.y / page.height : 0;
+    const isHeaderBand = page.height > 0 && block.y <= page.height * HEADER_BAND_RATIO;
+    const yRatio = page.height > 0 ? (isHeaderBand ? block.y / page.height : (block.y + block.height) / page.height) : 0;
     const prevEntry = state.seenBandEntries.get(key);
     const nextEntry = prevEntry
       ? {
@@ -340,6 +341,7 @@ function processPageBlocks(
     medianFont,
     config.fixHyphens,
     page.pageIndex,
+    config.documentId,
   );
   const safeImages = (page.imageUris ?? []).filter(isSafeImageUri);
 
@@ -378,7 +380,7 @@ function processPageBlocks(
         state.pendingChars = formatSlideBlocks(state.pendingBlocks).length;
 
         const mergedPieces = splitOversizedBlock(
-          { type: 'paragraph', text: mergedText, blockIndex: last.blockIndex },
+          { ...(last.id ? { id: last.id } : {}), ...(last.sourcePage !== undefined ? { sourcePage: last.sourcePage } : {}), ...(last.sourceBlockIndex !== undefined ? { sourceBlockIndex: last.sourceBlockIndex } : {}), ...(last.bounds ? { bounds: last.bounds } : {}), type: 'paragraph', text: mergedText, blockIndex: last.blockIndex },
           config.maxChars,
         );
         mergedPieces.forEach((piece, pieceIdx) => {
@@ -464,7 +466,17 @@ function processPageBlocks(
   // Attach embedded local figure URIs to this page's slides (flushed per image page to keep exact anchors).
   if (safeImages.length > 0) {
     if (hasPendingContent(state) && !state.pendingImageUri) {
-      state.pendingImageUri = safeImages[imageCursor++];
+      const idx = imageCursor++;
+      const uri = safeImages[idx]!;
+      state.pendingImageUri = uri;
+      state.pendingBlocks.push({
+        id: `${config.documentId}:e1:p${page.pageIndex}:img${idx}`,
+        type: 'image',
+        uri,
+        sourcePage: page.pageIndex,
+        sourceBlockIndex: filtered.length + idx,
+        blockIndex: state.pendingBlocks.length,
+      });
       flushPending(state, config, out);
     }
     while (imageCursor < safeImages.length) {
@@ -477,6 +489,16 @@ function processPageBlocks(
         chapterLabel: state.activeChapterLabel ?? `Page ${page.pageIndex + 1}`,
         heading: `Figure from page ${page.pageIndex + 1}`,
         body: `Embedded figure extracted from page ${page.pageIndex + 1}.`,
+        blocks: [
+          {
+            id: `${config.documentId}:e1:p${page.pageIndex}:img${imageCursor - 1}`,
+            type: 'image',
+            uri: imageUri,
+            sourcePage: page.pageIndex,
+            sourceBlockIndex: filtered.length + imageCursor - 1,
+            blockIndex: 0,
+          },
+        ],
         imageUri,
         anchor: {
           documentId: config.documentId,

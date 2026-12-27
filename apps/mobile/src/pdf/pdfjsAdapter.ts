@@ -218,7 +218,13 @@ function isStandalonePageMarker(
  * 3. Regions & Paragraphs: cluster lines within the same column region, keeping
  *    footnotes, sidebars, table cells, captions, and separate columns isolated.
  */
-export function convertPdfJsTextContentToPage(params: {
+export interface PdfJsPageConvertResult {
+  page: RawPageInput;
+  truncatedKind?: 'text-items' | 'page-chars';
+  removedPageMarkers: string[];
+}
+
+export function convertPdfJsTextContentToPageDetailed(params: {
   pageIndex: number;
   pageWidth: number;
   pageHeight: number;
@@ -226,7 +232,7 @@ export function convertPdfJsTextContentToPage(params: {
   textContent: PdfJsTextContentLike;
   maxTextItems?: number;
   maxPageChars?: number;
-}): RawPageInput {
+}): PdfJsPageConvertResult {
   const {
     pageIndex,
     pageWidth,
@@ -244,6 +250,8 @@ export function convertPdfJsTextContentToPage(params: {
   const runs: PositionedRun[] = [];
   const itemLimit = Math.min(textContent.items.length, Math.max(0, maxTextItems));
   let inspectedChars = 0;
+  let truncatedKind: 'text-items' | 'page-chars' | undefined =
+    textContent.items.length > itemLimit ? 'text-items' : undefined;
 
   for (let idx = 0; idx < itemLimit; idx += 1) {
     const rawItem = textContent.items[idx];
@@ -255,6 +263,7 @@ export function convertPdfJsTextContentToPage(params: {
       continue;
     }
     if (inspectedChars + str.length > maxPageChars && runs.length > 0) {
+      truncatedKind = truncatedKind ?? 'page-chars';
       break;
     }
     const clipped =
@@ -283,12 +292,15 @@ export function convertPdfJsTextContentToPage(params: {
     });
 
     if (inspectedChars >= maxPageChars) {
+      if (idx + 1 < itemLimit) {
+        truncatedKind = truncatedKind ?? 'page-chars';
+      }
       break;
     }
   }
 
   if (runs.length === 0) {
-    return { pageIndex, width: pageWidth, height: pageHeight, blocks: [] };
+    return { page: { pageIndex, width: pageWidth, height: pageHeight, blocks: [] }, truncatedKind, removedPageMarkers: [] };
   }
 
   // Sort top-to-bottom, then left-to-right in viewport coordinates.
@@ -349,11 +361,15 @@ export function convertPdfJsTextContentToPage(params: {
   }
 
   // Filter standalone header/footer page numbers (e.g. "Page 4 of 12", "14").
-  const meaningfulLines = lines.filter(
-    (line) =>
-      line.text.length > 0 &&
-      !isStandalonePageMarker(line.text, line.y, line.bottom, pageHeight),
-  );
+  const removedPageMarkers: string[] = [];
+  const meaningfulLines = lines.filter((line) => {
+    if (line.text.length === 0) return false;
+    if (isStandalonePageMarker(line.text, line.y, line.bottom, pageHeight)) {
+      removedPageMarkers.push(line.text);
+      return false;
+    }
+    return true;
+  });
 
   // Identify rows sharing a baseline across separated horizontal cells (tables, sidebars, columns).
   for (let i = 0; i < meaningfulLines.length; i += 1) {
@@ -463,9 +479,25 @@ export function convertPdfJsTextContentToPage(params: {
   }
 
   return {
-    pageIndex,
-    width: pageWidth,
-    height: pageHeight,
-    blocks,
+    page: {
+      pageIndex,
+      width: pageWidth,
+      height: pageHeight,
+      blocks,
+    },
+    truncatedKind,
+    removedPageMarkers,
   };
+}
+
+export function convertPdfJsTextContentToPage(params: {
+  pageIndex: number;
+  pageWidth: number;
+  pageHeight: number;
+  viewportTransform?: readonly number[];
+  textContent: PdfJsTextContentLike;
+  maxTextItems?: number;
+  maxPageChars?: number;
+}): RawPageInput {
+  return convertPdfJsTextContentToPageDetailed(params).page;
 }

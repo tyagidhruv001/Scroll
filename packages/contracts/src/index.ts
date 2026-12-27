@@ -14,9 +14,34 @@ export const PDF_SECURITY_LIMITS = {
   maxWebPdfBytes: 50 * 1024 * 1024,
   maxPages: 200,
   maxTextItemsPerPage: 12_000,
+  maxTotalTextItems: 120_000,
+  maxCharsPerPage: 250_000,
   maxExtractedChars: 2_000_000,
   maxSlides: 1_200,
+  maxImages: 200,
+  maxSlideBytes: 64 * 1024,
+  maxAggregateSlidesBytes: 12 * 1024 * 1024,
+  maxConcurrentWorkers: 1,
+  maxWorkerQueueSize: 4,
 } as const;
+
+export function estimateUtf8Bytes(value: string): number {
+  let bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
 
 const LOCAL_URI_PREFIXES = ['file://', 'content://', 'asset://'] as const;
 
@@ -60,16 +85,28 @@ export const SlideVariantSchema = z.enum([
   'keypoint',
 ]);
 
-export const SlideAnchorSchema = z.object({
-  documentId: DocumentIdSchema,
-  sourcePageIndex: z.number().int().nonnegative(),
-  blockOffset: z.number().int().nonnegative().default(0),
-});
+export const SlideAnchorSchema = z
+  .object({
+    documentId: DocumentIdSchema,
+    sourcePageIndex: z.number().int().nonnegative(),
+    blockOffset: z.number().int().nonnegative().default(0),
+  })
+  .strict();
+
+export const BlockBoundsSchema = z
+  .object({
+    x: z.number().finite(),
+    y: z.number().finite(),
+    width: z.number().finite().nonnegative(),
+    height: z.number().finite().nonnegative(),
+  })
+  .strict();
 
 const BlockSourceMetaShape = {
-  id: z.string().min(1).max(160).optional(),
+  id: z.string().min(1).max(200).optional(),
   sourcePage: z.number().int().nonnegative().optional(),
   sourceBlockIndex: z.number().int().nonnegative().optional(),
+  bounds: BlockBoundsSchema.optional(),
   blockIndex: z.number().int().nonnegative().default(0),
 };
 
@@ -172,7 +209,7 @@ export const SlideSchema = z.object({
   /** Local file URI only (rejects data:, remote URLs, and unknown schemes). */
   imageUri: LocalUriSchema.optional(),
   anchor: SlideAnchorSchema,
-});
+}).strict();
 
 export const DocumentStatusSchema = z.enum([
   'imported',
@@ -195,6 +232,16 @@ export const DocumentMetaSchema = z.object({
   /** Local app-sandboxed URI on native (never uploaded to backend/outbox). */
   sourceUri: LocalUriSchema.optional(),
   errorMessage: z.string().max(500).optional(),
+  /** Active published slide generation pointer (collision-resistant ID). */
+  activeGenerationId: z.string().min(1).max(128).optional(),
+  /** Monotonic content revision for accurate pagination cache invalidation. */
+  contentRevision: z.number().int().nonnegative().optional(),
+  extractionVersion: z.number().int().positive().optional(),
+  layoutVersion: z.number().int().positive().optional(),
+  truncated: z.boolean().optional(),
+  truncationReason: z.string().max(300).optional(),
+  /** Distinguishes converted slide availability from local original PDF blob availability. */
+  originalPdfAvailable: z.boolean().optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
   deletedAt: z.string().datetime().nullable().default(null),
@@ -380,3 +427,16 @@ export type CardDensity = z.infer<typeof CardDensitySchema>;
 export type ReaderPrefs = z.infer<typeof ReaderPrefsSchema>;
 export type OutboxOp = z.infer<typeof OutboxOpSchema>;
 export type HealthResponse = z.infer<typeof HealthResponseSchema>;
+
+export function estimateSlideByteSize(slide: Slide): number {
+  return estimateUtf8Bytes(JSON.stringify(slide));
+}
+
+export function estimateSlidesByteSize(slides: readonly Slide[]): number {
+  let total = 2; // []
+  for (let i = 0; i < slides.length; i += 1) {
+    if (i > 0) total += 1;
+    total += estimateSlideByteSize(slides[i]!);
+  }
+  return total;
+}

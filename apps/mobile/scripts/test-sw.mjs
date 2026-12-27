@@ -56,6 +56,12 @@ function createSwHarness(swSource, options = {}) {
         }
         return map.get(key);
       },
+      async keys() {
+        return Array.from(map.keys()).map((k) => ({ url: new URL(k, ORIGIN).href }));
+      },
+      async delete(req) {
+        return map.delete(normalizeKey(req));
+      },
     };
   };
 
@@ -84,6 +90,9 @@ function createSwHarness(swSource, options = {}) {
     clients: {
       async claim() {
         claimCalls += 1;
+      },
+      async matchAll() {
+        return options.clients ?? [];
       },
     },
     skipWaiting() {
@@ -116,6 +125,9 @@ function createSwHarness(swSource, options = {}) {
         headers: {
           'content-type': this.headers.get('content-type') ?? '',
           'cache-control': this.headers.get('cache-control') ?? '',
+          ...(this.headers.get('content-length')
+            ? { 'content-length': this.headers.get('content-length') }
+            : {}),
         },
       });
     }
@@ -132,8 +144,13 @@ function createSwHarness(swSource, options = {}) {
     Response: FakeResponse,
     Promise,
     Set,
+    Map,
     Array,
     Boolean,
+    Number,
+    Math,
+    Object,
+    parseInt,
   });
 
   async function dispatchLifecycle(type, data) {
@@ -149,14 +166,19 @@ function createSwHarness(swSource, options = {}) {
     await waited;
   }
 
-  function dispatchMessage(data, sourceUrl, origin) {
+  async function dispatchMessage(data, sourceUrl, origin, sourceId) {
     const handler = listeners.get('message');
     assert.ok(handler, 'Missing message listener');
+    let waited = Promise.resolve();
     handler({
       data,
       origin,
-      source: sourceUrl ? { url: sourceUrl } : undefined,
+      source: sourceUrl || sourceId ? { url: sourceUrl, id: sourceId } : undefined,
+      waitUntil(p) {
+        waited = p;
+      },
     });
+    await waited;
   }
 
   function dispatchFetch(url, init = {}) {
@@ -189,6 +211,7 @@ function createSwHarness(swSource, options = {}) {
         headers: {
           'content-type': contentType,
           ...(extra.cacheControl ? { 'cache-control': extra.cacheControl } : {}),
+          ...(extra.contentLength !== undefined ? { 'content-length': String(extra.contentLength) } : {}),
         },
       }),
     get skipWaitingCalls() {
@@ -382,7 +405,75 @@ async function runTests() {
     }
   }
 
-  console.log('SW_BEHAVIOR_TESTS_PASSED (6 suites)');
+  // 6. Phase 4: Retains active/previous shell cache while old client runs; keeps runtime cache.
+  {
+    const harness = createSwHarness(swTemplate, {
+      clients: [{ id: 'tab-old' }],
+      initialStores: [
+        ['scroll-shell-veryold', new Map()],
+        ['scroll-shell-prev123', new Map()],
+        ['scroll-shell-v1', new Map()],
+        ['scroll-runtime-v1', new Map([['/pdfjs/pdf.min.mjs', makeResponse('pdf', 200, 'application/javascript')]])],
+      ],
+    });
+    await harness.dispatchMessage(
+      { type: 'CLIENT_VERSION', cacheName: 'scroll-shell-prev123' },
+      `${ORIGIN}/`,
+      ORIGIN,
+      'tab-old',
+    );
+    await harness.dispatchLifecycle('activate');
+    assert.equal(harness.stores.has('scroll-shell-veryold'), false);
+    assert.equal(harness.stores.has('scroll-shell-prev123'), true, 'active client shell cache must be retained');
+    assert.equal(harness.stores.has('scroll-shell-v1'), true);
+    assert.equal(harness.stores.has('scroll-runtime-v1'), true, 'runtime cache must survive shell updates');
+
+    // Once tab-old migrates to current version, CLEANUP_OLD_CACHES deletes prev123 safely.
+    await harness.dispatchMessage(
+      { type: 'CLIENT_VERSION', cacheName: 'scroll-shell-v1' },
+      `${ORIGIN}/`,
+      ORIGIN,
+      'tab-old',
+    );
+    await harness.dispatchMessage({ type: 'CLEANUP_OLD_CACHES' }, `${ORIGIN}/`, ORIGIN, 'tab-old');
+    assert.equal(harness.stores.has('scroll-shell-prev123'), false);
+  }
+
+  // 7. Phase 4: Runtime cache is separate from shell cache and evicts oldest entries by count & bytes.
+  {
+    const runtimeEntries = new Map();
+    for (let i = 0; i < 60; i += 1) {
+      runtimeEntries.set(`/assets/img-${i}.png`, makeResponse('x', 200, 'image/png'));
+    }
+    const harness = createSwHarness(swTemplate, {
+      initialStores: [
+        ['scroll-shell-v1', new Map()],
+        ['scroll-runtime-v1', runtimeEntries],
+      ],
+      fetch: async (req) => {
+        const u = typeof req === 'string' ? req : req.url;
+        if (u.includes('big.png')) {
+          return harness.makeResponse('big', 200, 'image/png', { contentLength: 17 * 1024 * 1024 });
+        }
+        return harness.makeResponse('ok', 200, 'image/png', { contentLength: 128 });
+      },
+    });
+    const res = await harness.dispatchFetch(`${ORIGIN}/assets/img-60.png`);
+    assert.equal(res.status, 200);
+    await new Promise((r) => setTimeout(r, 20));
+    const rt = harness.stores.get('scroll-runtime-v1');
+    assert.ok(rt.size <= 60, `expected <= 60 runtime entries, got ${rt.size}`);
+    assert.equal(rt.has('/assets/img-0.png'), false, 'oldest runtime entry should be evicted');
+    assert.equal(rt.has('/assets/img-60.png'), true, 'newest runtime entry should be retained');
+    assert.equal(harness.stores.get('scroll-shell-v1').has('/assets/img-60.png'), false, 'runtime asset must not pollute shell cache');
+
+    const bigRes = await harness.dispatchFetch(`${ORIGIN}/assets/big.png`);
+    assert.equal(bigRes.status, 200);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(rt.has('/assets/big.png'), false, 'oversized runtime entry must be evicted immediately');
+  }
+
+  console.log('SW_BEHAVIOR_TESTS_PASSED (8 suites)');
 }
 
 runTests().catch((err) => {

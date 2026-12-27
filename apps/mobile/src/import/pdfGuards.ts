@@ -87,7 +87,7 @@ export function buildImportedDocumentRecord(params: {
       id: `${id}:0`,
       kind: 'text',
       heading: params.title,
-      body: `Verified %PDF- header and SHA-256 (${shortHash}…, ${sizeKb} KB). No scripts, XFA forms, or URI actions were executed. Full page extraction and reflow arrive in T3 (PDFium on Android, PDFKit on iOS, pdf.js Worker on Web).`,
+      body: `Verified %PDF- header and SHA-256 (${shortHash}…, ${sizeKb} KB). No scripts, XFA forms, or URI actions were executed. Local-first PDF extraction runs in the dedicated Web Worker on Web (native PDFium / PDFKit support follows separately).`,
       anchor: { documentId: id, sourcePageIndex: 0, blockOffset: 0 },
     },
   ];

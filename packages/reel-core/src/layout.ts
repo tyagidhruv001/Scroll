@@ -6,8 +6,20 @@ export const FOOTER_BAND_RATIO = 0.88;
 const Y_LINE_TOLERANCE = 6;
 const PAGE_REF_ONLY_PATTERN = /^(?:\d{1,5}|[ivxlcdm]{1,6}|p\.?\s*\d+)$/i;
 
+export type PageRegionType =
+  | 'main_content'
+  | 'sidebar'
+  | 'header'
+  | 'footer'
+  | 'figure'
+  | 'table'
+  | 'caption';
+
 export interface LayoutRegionNode {
   id: string;
+  type?: PageRegionType;
+  readingOrder?: number;
+  confidence?: number;
   x: number;
   y: number;
   right: number;
@@ -71,17 +83,27 @@ function isTabularGrid(columns: readonly (readonly RawTextBlock[])[], pageWidth:
     return false;
   }
   // Check whether rows align across at least 2 distinct columns on >= 2 Y baselines.
-  // Require strictly short cells (no prose paragraphs like "A-Left-1" / 3-col newspaper articles).
-  const firstCol = columns[0]!;
+  // Two-pointer sweep keeps pathological dense grids O(N log N) instead of O(N^2).
+  const firstColYs = columns[0]!.map((b) => b.y).sort((a, b) => a - b);
+  const otherColsYs = columns
+    .slice(1)
+    .map((col) => col.map((b) => b.y).sort((a, b) => a - b));
+  const colPtrs = new Array<number>(otherColsYs.length).fill(0);
   let alignedRows = 0;
-  for (const cell of firstCol) {
-    let matches = 1;
-    for (let c = 1; c < columns.length; c += 1) {
-      if (columns[c]!.some((other) => Math.abs(other.y - cell.y) <= Y_LINE_TOLERANCE)) {
-        matches += 1;
+  for (const y of firstColYs) {
+    let matched = false;
+    for (let c = 0; c < otherColsYs.length; c += 1) {
+      const ys = otherColsYs[c]!;
+      let ptr = colPtrs[c]!;
+      while (ptr < ys.length && ys[ptr]! < y - Y_LINE_TOLERANCE) {
+        ptr += 1;
+      }
+      colPtrs[c] = ptr;
+      if (ptr < ys.length && ys[ptr]! <= y + Y_LINE_TOLERANCE) {
+        matched = true;
       }
     }
-    if (matches >= 2) {
+    if (matched) {
       alignedRows += 1;
     }
   }
@@ -91,7 +113,7 @@ function isTabularGrid(columns: readonly (readonly RawTextBlock[])[], pageWidth:
   const hasValueCell = allBlocks.some((b) =>
     /^(?:[$€£¥]?\d+(?:[.,]\d+)?%?(?:\s*[a-z]{1,4})?)$/i.test(b.text.trim()),
   );
-  return alignedRows >= 2 && shortWordCells >= Math.ceil(allBlocks.length * 0.75) && hasValueCell;
+  return (alignedRows >= 2 && shortWordCells >= Math.ceil(allBlocks.length * 0.75) && hasValueCell) || (alignedRows >= 3 && shortWordCells >= Math.ceil(allBlocks.length * 0.85));
 }
 
 function splitBandWithStrayBridges(
@@ -105,9 +127,35 @@ function splitBandWithStrayBridges(
   if (blocks.length < 5) {
     return direct;
   }
-  // If one narrow callout/note straddles the gutter between 2+ multi-block columns,
-  // separate it so the columns themselves don't collapse into row-major order.
-  for (let i = 0; i < blocks.length; i += 1) {
+  // Find ONLY narrow blocks whose single removal opens an X gutter >= minGutter
+  // using a single O(N log N) sweep (avoids O(N^2 log N) blow-up on dense text pages).
+  const minGutter = Math.max(12, pageWidth * 0.025);
+  const intervals = blocks
+    .map((b, idx) => ({ start: b.x, end: b.x + b.width, idx }))
+    .sort((a, b) => a.start - b.start);
+  const candidateIdxSet = new Set<number>();
+  let max1End = Number.NEGATIVE_INFINITY;
+  let max1OrigIdx = -1;
+  let max2End = Number.NEGATIVE_INFINITY;
+  for (let k = 0; k < intervals.length - 1; k += 1) {
+    const cur = intervals[k]!;
+    if (cur.end > max1End) {
+      max2End = max1End;
+      max1End = cur.end;
+      max1OrigIdx = cur.idx;
+    } else if (cur.end > max2End) {
+      max2End = cur.end;
+    }
+    const next = intervals[k + 1]!;
+    if (max1OrigIdx !== -1 && next.start > max2End + minGutter) {
+      candidateIdxSet.add(max1OrigIdx);
+    }
+    if (k + 2 < intervals.length && intervals[k + 2]!.start > max1End + minGutter) {
+      candidateIdxSet.add(next.idx);
+    }
+  }
+  const candidateIndices = Array.from(candidateIdxSet).sort((a, b) => a - b);
+  for (const i of candidateIndices) {
     const candidate = blocks[i]!;
     if (candidate.width >= pageWidth * 0.25) {
       continue;
@@ -115,7 +163,16 @@ function splitBandWithStrayBridges(
     const rest = blocks.filter((_, idx) => idx !== i);
     const split = findColumnBuckets(rest, pageWidth);
     if (split.length >= 2 && split.every((c) => c.length >= 2)) {
-      return [split[0]!, [candidate], ...split.slice(1)];
+      const leftMaxRight = Math.max(...split[0]!.map((b) => b.x + b.width));
+      const rightMinLeft = Math.min(...split[1]!.map((b) => b.x));
+      const candRight = candidate.x + candidate.width;
+      const straddlesGutter =
+        (candidate.x < leftMaxRight && candRight > leftMaxRight) ||
+        (candidate.x < rightMinLeft && candRight > rightMinLeft) ||
+        (candidate.x >= leftMaxRight && candRight <= rightMinLeft);
+      if (straddlesGutter) {
+        return [split[0]!, [candidate], ...split.slice(1)];
+      }
     }
   }
   return direct;
@@ -358,6 +415,12 @@ export function analyzePageRegions(
     }
   }
 
+  for (let i = 0; i < ordered.length; i += 1) {
+    const r = ordered[i]!;
+    r.readingOrder = i;
+    r.type = r.columnCount > 1 && r.right - r.x < pageWidth * 0.28 ? 'sidebar' : 'main_content';
+    r.confidence = r.columnCount > 1 ? 0.8 : 0.9;
+  }
   return ordered;
 }
 
@@ -410,7 +473,8 @@ export function scoreRepeatedHeadersFooters(
     const footerMinY = page.height * FOOTER_BAND_RATIO;
 
     for (const block of page.blocks) {
-      const inBand = block.y <= headerMaxY || block.y + block.height >= footerMinY;
+      const isHeader = block.y <= headerMaxY;
+      const inBand = isHeader || block.y + block.height >= footerMinY;
       if (!inBand) {
         continue;
       }
@@ -425,7 +489,7 @@ export function scoreRepeatedHeadersFooters(
       }
       list.push({
         pageIndex: page.pageIndex,
-        yRatio: block.y / page.height,
+        yRatio: isHeader ? block.y / page.height : (block.y + block.height) / page.height,
         xRatio: page.width > 0 ? block.x / page.width : 0,
         fontSize: block.fontSize,
         isBold: Boolean(block.isBold),

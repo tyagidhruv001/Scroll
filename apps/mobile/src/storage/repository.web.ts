@@ -2,10 +2,14 @@ import {
   DEFAULT_READER_PREFS,
   DocumentMetaSchema,
   OutboxOpSchema,
+  PDF_SECURITY_LIMITS,
   ReaderPrefsSchema,
   ReadingStatsSchema,
+  SLIDE_EXTRACTION_VERSION,
+  SLIDE_LAYOUT_VERSION,
   SlideNoteSchema,
   SlideSchema,
+  estimateSlideByteSize,
   type Bookmark,
   type DocumentMeta,
   type Highlight,
@@ -16,14 +20,24 @@ import {
   type SlideNote,
 } from '@scroll/contracts';
 import {
+  isDocumentImportLocked,
+  tryWithRecoveryLock,
+} from '../import/importLock.web';
+import {
+  deletePdfBlobDetailed,
+  getBlobStoreDiagnostics,
+  listPdfBlobIdsDetailed,
+  type BlobStoreDiagnostics,
+} from '../pdf/pdfBlobStore.web';
+import {
   createEmptyStats,
   normalizeStatsForDate,
   recordSlideReadStats,
 } from '../stats/statsLogic';
-import { deletePdfBlob, listPdfBlobIds } from '../pdf/pdfBlobStore.web';
 import {
   SLIDE_WRITE_CHUNK_SIZE,
   chunkItems,
+  createGenerationId,
   deriveBookmarkId,
   deriveHighlightId,
   deriveNoteId,
@@ -34,24 +48,50 @@ import {
 } from './types';
 
 const IDB_NAME = 'scroll-db';
-const IDB_VERSION = 3;
+const IDB_VERSION = 4;
+const CLEANUP_BATCH_SIZE = 100;
 
 interface StoredDocumentRecord extends DocumentMeta {
   activeGeneration?: number;
 }
 
 interface StoredSlideRecord {
-  /** Primary key in `slides` object store (`${docId}:g${gen}:${idx}` for staged generations). */
   id: string;
   documentId: string;
   slideIndex: number;
   generation?: number;
+  generationId?: string;
   logicalSlideId?: string;
   slide: Slide;
 }
 
+interface PendingDeletionRecord {
+  documentId: string;
+  createdAt: string;
+  attempts: number;
+  lastError?: string;
+}
+
+export interface StorageDiagnostics {
+  prefsCorrupt: boolean;
+  statsCorrupt: boolean;
+  pendingDeletions: number;
+  cleanupErrors: string[];
+  blobStore: BlobStoreDiagnostics;
+}
+
 let dbPromise: Promise<IDBDatabase> | null = null;
 let lastGeneration = 0;
+let prefsCorruptFlag = false;
+let statsCorruptFlag = false;
+const recentCleanupErrors: string[] = [];
+
+function recordCleanupError(msg: string): void {
+  recentCleanupErrors.push(msg.slice(0, 240));
+  if (recentCleanupErrors.length > 20) {
+    recentCleanupErrors.shift();
+  }
+}
 
 function nextGeneration(explicit?: number): number {
   if (explicit !== undefined) {
@@ -63,9 +103,20 @@ function nextGeneration(explicit?: number): number {
   return gen;
 }
 
-/**
- * Opens IndexedDB with proper failure reset, `onblocked`, and `onversionchange` handling (F10).
- */
+function isSlideInActiveGeneration(
+  rec: StoredSlideRecord,
+  doc: StoredDocumentRecord | undefined,
+): boolean {
+  if (!doc) return false;
+  if (doc.activeGenerationId !== undefined) {
+    return rec.generationId === doc.activeGenerationId;
+  }
+  if (doc.activeGeneration !== undefined) {
+    return rec.generation === doc.activeGeneration;
+  }
+  return rec.generation === undefined && rec.generationId === undefined;
+}
+
 export function openIdb(): Promise<IDBDatabase> {
   if (dbPromise) {
     return dbPromise;
@@ -110,6 +161,9 @@ export function openIdb(): Promise<IDBDatabase> {
         const jobs = db.createObjectStore('import_jobs', { keyPath: 'id' });
         jobs.createIndex('by_document', 'documentId', { unique: false });
       }
+      if (!db.objectStoreNames.contains('pending_deletions')) {
+        db.createObjectStore('pending_deletions', { keyPath: 'documentId' });
+      }
     };
     req.onblocked = () => {
       reject(new Error('IndexedDB upgrade blocked by another open tab.'));
@@ -133,7 +187,6 @@ export function openIdb(): Promise<IDBDatabase> {
       reject(req.error ?? new Error('IndexedDB open failed'));
     };
   }).catch((err: unknown) => {
-    // Reset cached promise on EVERY failure so subsequent calls can retry (F10).
     if (dbPromise === pending) {
       dbPromise = null;
     }
@@ -163,48 +216,91 @@ function yieldEventLoop(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-async function deleteSlideRecordsByPredicate(
+function validateSlidesWithSizeBudget(slides: readonly Slide[]): Slide[] {
+  const validated: Slide[] = [];
+  let totalBytes = 2;
+  for (let i = 0; i < slides.length; i += 1) {
+    const valid = SlideSchema.parse(slides[i]);
+    const slideBytes = estimateSlideByteSize(valid);
+    if (slideBytes > PDF_SECURITY_LIMITS.maxSlideBytes) {
+      throw new Error(
+        `Slide ${i + 1} exceeds ${Math.round(PDF_SECURITY_LIMITS.maxSlideBytes / 1024)} KB safety limit.`,
+      );
+    }
+    totalBytes += slideBytes + (i > 0 ? 1 : 0);
+    if (totalBytes > PDF_SECURITY_LIMITS.maxAggregateSlidesBytes) {
+      throw new Error(
+        `Converted slides exceed ${Math.round(PDF_SECURITY_LIMITS.maxAggregateSlidesBytes / (1024 * 1024))} MB limit.`,
+      );
+    }
+    validated.push(valid);
+  }
+  return validated;
+}
+
+async function deleteSlideRecordsInBatches(
   db: IDBDatabase,
   documentId: string,
   shouldDelete: (rec: StoredSlideRecord) => boolean,
-): Promise<void> {
-  const tx = db.transaction('slides', 'readwrite');
-  const store = tx.objectStore('slides');
+  batchSize = CLEANUP_BATCH_SIZE,
+): Promise<number> {
+  const readTx = db.transaction('slides', 'readonly');
   const records = await reqToPromise<StoredSlideRecord[]>(
-    store.index('by_document').getAll(documentId),
+    readTx.objectStore('slides').index('by_document').getAll(documentId),
   );
-  for (const rec of records) {
-    if (shouldDelete(rec)) {
-      store.delete(rec.id);
+  const toDelete = records.filter(shouldDelete).map((r) => r.id);
+  const batches = chunkItems(toDelete, batchSize);
+  for (const batch of batches) {
+    const tx = db.transaction('slides', 'readwrite');
+    const store = tx.objectStore('slides');
+    for (const id of batch) {
+      store.delete(id);
+    }
+    await txDone(tx);
+    if (batches.length > 1) {
+      await yieldEventLoop();
     }
   }
-  await txDone(tx);
+  return toDelete.length;
 }
 
-async function deleteByDocumentIndex(
-  db: IDBDatabase,
-  storeName: 'slides' | 'bookmarks' | 'highlights' | 'notes' | 'import_jobs',
-  documentId: string,
-): Promise<void> {
-  const tx = db.transaction(storeName, 'readwrite');
-  const store = tx.objectStore(storeName);
-  const keys = await reqToPromise<IDBValidKey[]>(
-    store.index('by_document').getAllKeys(documentId),
-  );
-  for (const key of keys) {
-    store.delete(key);
+async function processPendingDeletions(db: IDBDatabase): Promise<number> {
+  if (!db.objectStoreNames.contains('pending_deletions')) {
+    return 0;
   }
-  await txDone(tx);
+  const readTx = db.transaction('pending_deletions', 'readonly');
+  const pending = await reqToPromise<PendingDeletionRecord[]>(
+    readTx.objectStore('pending_deletions').getAll(),
+  );
+  let resolved = 0;
+  for (const entry of pending) {
+    const del = await deletePdfBlobDetailed(entry.documentId);
+    if (del.ok) {
+      const tx = db.transaction('pending_deletions', 'readwrite');
+      tx.objectStore('pending_deletions').delete(entry.documentId);
+      await txDone(tx);
+      resolved += 1;
+    } else {
+      recordCleanupError(`blob delete failed (${entry.documentId}): ${del.reason}`);
+      const tx = db.transaction('pending_deletions', 'readwrite');
+      tx.objectStore('pending_deletions').put({
+        ...entry,
+        attempts: entry.attempts + 1,
+        lastError: del.message.slice(0, 240),
+      } satisfies PendingDeletionRecord);
+      await txDone(tx);
+    }
+  }
+  return resolved;
 }
 
 function filterActiveSlides(
   records: readonly StoredSlideRecord[],
-  activeGeneration: number | undefined,
+  doc: StoredDocumentRecord | undefined,
 ): Slide[] {
-  const visible =
-    activeGeneration !== undefined
-      ? records.filter((r) => r.generation === activeGeneration)
-      : records.filter((r) => r.generation === undefined);
+  const visible = doc
+    ? records.filter((r) => isSlideInActiveGeneration(r, doc))
+    : records.filter((r) => r.generation === undefined && r.generationId === undefined);
   return visible
     .sort((a, b) => a.slideIndex - b.slideIndex)
     .map((record) => record.slide);
@@ -215,11 +311,233 @@ function stripInternalDocFields(doc: StoredDocumentRecord): DocumentMeta {
   return meta;
 }
 
-/**
- * Web-only IndexedDB storage adapter (zero `expo-sqlite` WASM imported on web).
- * Implements F10 (retryable open + versionchange/blocked), F11 (explicit soft/restore/permanent delete),
- * F12 (persistent `import_jobs` + startup recovery), and F13 (chunked generation-based slide writes).
- */
+export async function updateImportJobIfActive(job: ImportJob): Promise<boolean> {
+  const db = await openIdb();
+  const tx = db.transaction('import_jobs', 'readwrite');
+  const store = tx.objectStore('import_jobs');
+  const existing = await reqToPromise<ImportJob | undefined>(store.get(job.id));
+  if (existing && !isActiveImportStatus(existing.status)) {
+    return false;
+  }
+  if (
+    existing?.generationId &&
+    job.generationId &&
+    existing.generationId !== job.generationId
+  ) {
+    return false;
+  }
+  store.put(job);
+  await txDone(tx);
+  return true;
+}
+
+export async function stageAndPublishSlides(params: {
+  documentId: string;
+  slides: readonly Slide[];
+  generationId?: string;
+  pageCount: number;
+  truncated?: boolean;
+  truncationReason?: string;
+  originalPdfAvailable?: boolean;
+  expectedPreviousGenerationId?: string;
+  job?: ImportJob;
+  chunkSize?: number;
+  nowIso?: string;
+}): Promise<{ generationId: string; document: DocumentMeta }> {
+  const {
+    documentId,
+    slides,
+    generationId = createGenerationId(),
+    pageCount,
+    truncated,
+    truncationReason,
+    originalPdfAvailable,
+    expectedPreviousGenerationId,
+    job,
+    chunkSize = SLIDE_WRITE_CHUNK_SIZE,
+    nowIso = new Date().toISOString(),
+  } = params;
+
+  const validated = validateSlidesWithSizeBudget(slides);
+  const db = await openIdb();
+  const chunks = chunkItems(validated, chunkSize);
+
+  try {
+    let offset = 0;
+    for (const batch of chunks) {
+      const tx = db.transaction('slides', 'readwrite');
+      const slideStore = tx.objectStore('slides');
+      for (let i = 0; i < batch.length; i += 1) {
+        const slide = batch[i]!;
+        const slideIndex = offset + i;
+        const record: StoredSlideRecord = {
+          id: `${documentId}:gid_${generationId}:${slideIndex}`,
+          logicalSlideId: slide.id,
+          documentId,
+          slideIndex,
+          generationId,
+          slide,
+        };
+        slideStore.put(record);
+      }
+      await txDone(tx);
+      offset += batch.length;
+      if (chunks.length > 1) {
+        await yieldEventLoop();
+      }
+    }
+
+    const pubTx = db.transaction(['documents', 'import_jobs', 'slides'], 'readwrite');
+    const docStore = pubTx.objectStore('documents');
+    const jobStore = pubTx.objectStore('import_jobs');
+    const slideStore = pubTx.objectStore('slides');
+
+    const doc = await reqToPromise<StoredDocumentRecord | undefined>(
+      docStore.get(documentId),
+    );
+    if (!doc || doc.deletedAt) {
+      throw new Error('Document was deleted before publication completed.');
+    }
+    if (
+      expectedPreviousGenerationId !== undefined &&
+      doc.activeGenerationId !== undefined &&
+      doc.activeGenerationId !== expectedPreviousGenerationId
+    ) {
+      throw new Error('A newer slide generation was already published for this document.');
+    }
+
+    const docSlides = await reqToPromise<StoredSlideRecord[]>(
+      slideStore.index('by_document').getAll(documentId),
+    );
+    const stagedCount = docSlides.filter((r) => r.generationId === generationId).length;
+    if (stagedCount !== validated.length) {
+      throw new Error(
+        `Incomplete slide staging detected (${stagedCount} / ${validated.length}).`,
+      );
+    }
+
+    const readyDoc: StoredDocumentRecord = {
+      ...doc,
+      activeGeneration: undefined,
+      activeGenerationId: generationId,
+      contentRevision: (doc.contentRevision ?? 0) + 1,
+      extractionVersion: SLIDE_EXTRACTION_VERSION,
+      layoutVersion: SLIDE_LAYOUT_VERSION,
+      status: 'ready',
+      pageCount: Math.max(0, Math.trunc(pageCount)),
+      slideCount: validated.length,
+      truncated,
+      truncationReason,
+      originalPdfAvailable: originalPdfAvailable ?? doc.originalPdfAvailable,
+      errorMessage: undefined,
+      updatedAt: nowIso,
+    };
+    docStore.put(readyDoc);
+
+    if (job) {
+      jobStore.put({
+        ...job,
+        status: 'completed',
+        generationId,
+        processedPages: Math.max(0, Math.trunc(pageCount)),
+        currentPage: Math.max(0, Math.trunc(pageCount)),
+        totalPages: Math.max(0, Math.trunc(pageCount)),
+        progress: 100,
+        error: undefined,
+        errorMessage: undefined,
+        updatedAt: nowIso,
+      } satisfies ImportJob);
+    }
+
+    await txDone(pubTx);
+
+    await deleteSlideRecordsInBatches(
+      db,
+      documentId,
+      (rec) => rec.generationId !== generationId,
+    ).catch((err: unknown) => {
+      recordCleanupError(
+        `obsolete generation cleanup (${documentId}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+
+    return { generationId, document: stripInternalDocFields(readyDoc) };
+  } catch (err) {
+    await deleteSlideRecordsInBatches(
+      db,
+      documentId,
+      (rec) => rec.generationId === generationId,
+    ).catch((cleanupErr: unknown) => {
+      recordCleanupError(
+        `rollback cleanup (${documentId}): ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
+      );
+    });
+    throw err;
+  }
+}
+
+export async function removeCachedOriginalPdf(documentId: string): Promise<{
+  ok: boolean;
+  message?: string;
+}> {
+  const res = await deletePdfBlobDetailed(documentId);
+  if (!res.ok) {
+    return { ok: false, message: res.message };
+  }
+  const db = await openIdb();
+  const tx = db.transaction('documents', 'readwrite');
+  const store = tx.objectStore('documents');
+  const existing = await reqToPromise<StoredDocumentRecord | undefined>(store.get(documentId));
+  if (existing) {
+    store.put({
+      ...existing,
+      originalPdfAvailable: false,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+  await txDone(tx);
+  return { ok: true };
+}
+
+export async function patchPrefs(patch: Partial<ReaderPrefs>): Promise<ReaderPrefs> {
+  const db = await openIdb();
+  const tx = db.transaction('prefs', 'readwrite');
+  const store = tx.objectStore('prefs');
+  const row = await reqToPromise<{ key: string; value: ReaderPrefs } | undefined>(
+    store.get('reader'),
+  );
+  const baseParsed = row ? ReaderPrefsSchema.safeParse(row.value) : null;
+  const base = baseParsed?.success ? baseParsed.data : DEFAULT_READER_PREFS;
+  const next = ReaderPrefsSchema.parse({ ...base, ...patch });
+  store.put({ key: 'reader', value: next });
+  await txDone(tx);
+  return next;
+}
+
+export async function getStorageDiagnostics(): Promise<StorageDiagnostics> {
+  const blobStore = await getBlobStoreDiagnostics();
+  let pendingDeletions = 0;
+  try {
+    const db = await openIdb();
+    if (db.objectStoreNames.contains('pending_deletions')) {
+      const tx = db.transaction('pending_deletions', 'readonly');
+      const keys = await reqToPromise<IDBValidKey[]>(
+        tx.objectStore('pending_deletions').getAllKeys(),
+      );
+      pendingDeletions = keys.length;
+    }
+  } catch (err: unknown) {
+    recordCleanupError(err instanceof Error ? err.message : String(err));
+  }
+  return {
+    prefsCorrupt: prefsCorruptFlag,
+    statsCorrupt: statsCorruptFlag,
+    pendingDeletions,
+    cleanupErrors: [...recentCleanupErrors],
+    blobStore,
+  };
+}
+
 export const scrollRepository: ScrollRepository = {
   async init() {
     await openIdb();
@@ -257,10 +575,11 @@ export const scrollRepository: ScrollRepository = {
     const existing = await reqToPromise<StoredDocumentRecord | undefined>(
       store.get(valid.id),
     );
-    // Preserve activeGeneration across metadata updates so published slides remain visible.
     const next: StoredDocumentRecord = {
       ...valid,
       activeGeneration: existing?.activeGeneration,
+      activeGenerationId: valid.activeGenerationId ?? existing?.activeGenerationId,
+      contentRevision: valid.contentRevision ?? existing?.contentRevision,
     };
     store.put(next);
     await txDone(tx);
@@ -290,15 +609,43 @@ export const scrollRepository: ScrollRepository = {
 
   async permanentlyDeleteDocument(id) {
     const db = await openIdb();
-    await deleteByDocumentIndex(db, 'slides', id);
-    await deleteByDocumentIndex(db, 'bookmarks', id);
-    await deleteByDocumentIndex(db, 'highlights', id);
-    await deleteByDocumentIndex(db, 'notes', id);
-    await deleteByDocumentIndex(db, 'import_jobs', id);
-    const tx = db.transaction('documents', 'readwrite');
+    const storeNames = [
+      'slides',
+      'bookmarks',
+      'highlights',
+      'notes',
+      'import_jobs',
+      'documents',
+      ...(db.objectStoreNames.contains('pending_deletions') ? ['pending_deletions'] : []),
+    ];
+    const tx = db.transaction(storeNames, 'readwrite');
+    for (const storeName of ['slides', 'bookmarks', 'highlights', 'notes', 'import_jobs']) {
+      const store = tx.objectStore(storeName);
+      const keys = await reqToPromise<IDBValidKey[]>(
+        store.index('by_document').getAllKeys(id),
+      );
+      for (const key of keys) {
+        store.delete(key);
+      }
+    }
     tx.objectStore('documents').delete(id);
+    if (db.objectStoreNames.contains('pending_deletions')) {
+      tx.objectStore('pending_deletions').put({
+        documentId: id,
+        createdAt: new Date().toISOString(),
+        attempts: 0,
+      } satisfies PendingDeletionRecord);
+    }
     await txDone(tx);
-    await deletePdfBlob(id);
+
+    const del = await deletePdfBlobDetailed(id);
+    if (del.ok && db.objectStoreNames.contains('pending_deletions')) {
+      const ackTx = db.transaction('pending_deletions', 'readwrite');
+      ackTx.objectStore('pending_deletions').delete(id);
+      await txDone(ackTx);
+    } else if (!del.ok) {
+      recordCleanupError(`permanent delete blob (${id}): ${del.reason}`);
+    }
   },
 
   async getSlides(documentId) {
@@ -310,14 +657,33 @@ export const scrollRepository: ScrollRepository = {
     const records = await reqToPromise<StoredSlideRecord[]>(
       tx.objectStore('slides').index('by_document').getAll(documentId),
     );
-    return filterActiveSlides(records, doc?.activeGeneration);
+    return filterActiveSlides(records, doc);
   },
 
   async listAllFeedSlides() {
-    const docs = await this.listDocuments();
+    const db = await openIdb();
+    const tx = db.transaction(['documents', 'slides'], 'readonly');
+    const allDocs = await reqToPromise<StoredDocumentRecord[]>(
+      tx.objectStore('documents').getAll(),
+    );
+    const allSlideRecords = await reqToPromise<StoredSlideRecord[]>(
+      tx.objectStore('slides').getAll(),
+    );
+    const slidesByDoc = new Map<string, StoredSlideRecord[]>();
+    for (const rec of allSlideRecords) {
+      let bucket = slidesByDoc.get(rec.documentId);
+      if (!bucket) {
+        bucket = [];
+        slidesByDoc.set(rec.documentId, bucket);
+      }
+      bucket.push(rec);
+    }
+    const docs = allDocs
+      .filter((d) => !d.deletedAt)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     const items: FeedSlideItem[] = [];
     for (const doc of docs) {
-      const slides = await this.getSlides(doc.id);
+      const slides = filterActiveSlides(slidesByDoc.get(doc.id) ?? [], doc);
       for (let i = 0; i < slides.length; i += 1) {
         items.push({
           slide: slides[i]!,
@@ -332,14 +698,13 @@ export const scrollRepository: ScrollRepository = {
   },
 
   async replaceSlides(documentId, slides, options) {
-    const validated = slides.map((s) => SlideSchema.parse(s));
+    const validated = validateSlidesWithSizeBudget(slides);
     const db = await openIdb();
     const chunkSize = options?.chunkSize ?? SLIDE_WRITE_CHUNK_SIZE;
     const generation = nextGeneration(options?.generation);
     const chunks = chunkItems(validated, chunkSize);
 
     try {
-      // Stage new generation in small transactions so large decks stay responsive (F13).
       let offset = 0;
       for (const batch of chunks) {
         const tx = db.transaction('slides', 'readwrite');
@@ -364,7 +729,6 @@ export const scrollRepository: ScrollRepository = {
         }
       }
 
-      // Atomically publish the completed generation pointer.
       const pubTx = db.transaction('documents', 'readwrite');
       const docStore = pubTx.objectStore('documents');
       const doc = await reqToPromise<StoredDocumentRecord | undefined>(
@@ -374,27 +738,35 @@ export const scrollRepository: ScrollRepository = {
         docStore.put({
           ...doc,
           activeGeneration: generation,
+          activeGenerationId: undefined,
+          contentRevision: (doc.contentRevision ?? 0) + 1,
           slideCount: validated.length,
           updatedAt: new Date().toISOString(),
         });
       }
       await txDone(pubTx);
 
-      // Clean up superseded generation rows best-effort after publication succeeds.
-      void deleteSlideRecordsByPredicate(
+      await deleteSlideRecordsInBatches(
         db,
         documentId,
         (rec) => rec.generation !== generation,
-      ).catch(() => undefined);
+      ).catch((err: unknown) => {
+        recordCleanupError(
+          `superseded cleanup (${documentId}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
 
       return generation;
     } catch (err) {
-      // Roll back ONLY the unpublished generation so previously published slides remain intact.
-      await deleteSlideRecordsByPredicate(
+      await deleteSlideRecordsInBatches(
         db,
         documentId,
         (rec) => rec.generation === generation,
-      ).catch(() => undefined);
+      ).catch((cleanupErr: unknown) => {
+        recordCleanupError(
+          `rollback (${documentId}): ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`,
+        );
+      });
       throw err;
     }
   },
@@ -417,94 +789,164 @@ export const scrollRepository: ScrollRepository = {
   },
 
   async recoverInterruptedImports(nowIso = new Date().toISOString()) {
-    const db = await openIdb();
-    const jobs = await this.listImportJobs();
-    const recovered: ImportJob[] = [];
+    const locked = await tryWithRecoveryLock(async () => {
+      const db = await openIdb();
+      await processPendingDeletions(db).catch((err: unknown) => {
+        recordCleanupError(
+          `pending deletions: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
 
-    for (const job of jobs) {
-      if (!isActiveImportStatus(job.status)) {
-        continue;
-      }
+      const jobs = await this.listImportJobs();
+      const recovered: ImportJob[] = [];
 
-      const tx = db.transaction('documents', 'readonly');
-      const doc = await reqToPromise<StoredDocumentRecord | undefined>(
-        tx.objectStore('documents').get(job.documentId),
-      );
+      for (const job of jobs) {
+        if (!isActiveImportStatus(job.status)) {
+          continue;
+        }
+        if (await isDocumentImportLocked(job.documentId)) {
+          continue;
+        }
 
-      // If document already finished publishing this generation, reconcile job as completed.
-      if (
-        doc &&
-        doc.status === 'ready' &&
-        doc.slideCount > 0 &&
-        (job.generation === undefined || doc.activeGeneration === job.generation)
-      ) {
-        const reconciled: ImportJob = {
+        const tx = db.transaction(['documents', 'import_jobs', 'slides'], 'readwrite');
+        const docStore = tx.objectStore('documents');
+        const jobStore = tx.objectStore('import_jobs');
+        const slideStore = tx.objectStore('slides');
+
+        const doc = await reqToPromise<StoredDocumentRecord | undefined>(
+          docStore.get(job.documentId),
+        );
+        const docSlides = await reqToPromise<StoredSlideRecord[]>(
+          slideStore.index('by_document').getAll(job.documentId),
+        );
+        const activeSlideCount = doc
+          ? docSlides.filter((r) => isSlideInActiveGeneration(r, doc)).length
+          : 0;
+        const jobMatchesActive =
+          doc !== undefined &&
+          (job.generationId !== undefined
+            ? doc.activeGenerationId === job.generationId
+            : job.generation === undefined || doc.activeGeneration === job.generation);
+
+        if (doc && doc.status === 'ready' && activeSlideCount > 0 && jobMatchesActive) {
+          const reconciled: ImportJob = {
+            ...job,
+            status: 'completed',
+            progress: 100,
+            updatedAt: nowIso,
+          };
+          jobStore.put(reconciled);
+          await txDone(tx);
+          recovered.push(reconciled);
+          continue;
+        }
+
+        const failedJob: ImportJob = {
           ...job,
-          status: 'completed',
+          status: 'failed',
+          errorMessage: 'Import was interrupted before completion.',
+          error: {
+            code: 'INTERRUPTED',
+            message: 'Import was interrupted before completion.',
+          },
           updatedAt: nowIso,
         };
-        await this.upsertImportJob(reconciled);
-        recovered.push(reconciled);
-        continue;
+        jobStore.put(failedJob);
+
+        if (doc && doc.status === 'parsing') {
+          docStore.put({
+            ...doc,
+            status: 'error',
+            errorMessage: 'Import was interrupted — tap Retry to re-convert.',
+            updatedAt: nowIso,
+          });
+        }
+        await txDone(tx);
+        recovered.push(failedJob);
+
+        if (job.generationId !== undefined || job.generation !== undefined) {
+          await deleteSlideRecordsInBatches(
+            db,
+            job.documentId,
+            (rec) =>
+              !isSlideInActiveGeneration(rec, doc) &&
+              ((job.generationId !== undefined && rec.generationId === job.generationId) ||
+                (job.generation !== undefined && rec.generation === job.generation)),
+          ).catch((err: unknown) => {
+            recordCleanupError(
+              `interrupted slide cleanup (${job.documentId}): ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
+        }
       }
 
-      // Remove any unpublished partial generation slides (never expose incomplete data as ready).
-      if (job.generation !== undefined) {
-        await deleteSlideRecordsByPredicate(
+      const docReadTx = db.transaction('documents', 'readonly');
+      const allDocs = await reqToPromise<StoredDocumentRecord[]>(
+        docReadTx.objectStore('documents').getAll(),
+      );
+      const knownDocIds = new Set<string>();
+      for (const doc of allDocs) {
+        knownDocIds.add(doc.id);
+        if (!doc.deletedAt && doc.status === 'parsing') {
+          if (await isDocumentImportLocked(doc.id)) {
+            continue;
+          }
+          const fixTx = db.transaction('documents', 'readwrite');
+          const fixStore = fixTx.objectStore('documents');
+          const fresh = await reqToPromise<StoredDocumentRecord | undefined>(
+            fixStore.get(doc.id),
+          );
+          if (fresh && !fresh.deletedAt && fresh.status === 'parsing') {
+            fixStore.put({
+              ...fresh,
+              status: 'error',
+              errorMessage: 'Import was interrupted — tap Retry to re-convert.',
+              updatedAt: nowIso,
+            });
+          }
+          await txDone(fixTx);
+        }
+      }
+
+      for (const doc of allDocs) {
+        if (
+          doc.status !== 'ready' ||
+          (doc.activeGenerationId === undefined && doc.activeGeneration === undefined)
+        ) {
+          continue;
+        }
+        if (await isDocumentImportLocked(doc.id)) {
+          continue;
+        }
+        await deleteSlideRecordsInBatches(
           db,
-          job.documentId,
-          (rec) => rec.generation === job.generation && rec.generation !== doc?.activeGeneration,
-        ).catch(() => undefined);
-      }
-
-      const failedJob: ImportJob = {
-        ...job,
-        status: 'failed',
-        errorMessage: 'Import was interrupted before completion.',
-        updatedAt: nowIso,
-      };
-      await this.upsertImportJob(failedJob);
-      recovered.push(failedJob);
-
-      if (doc && doc.status === 'parsing') {
-        const fixTx = db.transaction('documents', 'readwrite');
-        fixTx.objectStore('documents').put({
-          ...doc,
-          status: 'error',
-          errorMessage: 'Import was interrupted — tap Retry to re-convert.',
-          updatedAt: nowIso,
-        });
-        await txDone(fixTx);
-      }
-    }
-
-    // Also catch orphan documents stuck in `parsing` without an active job record.
-    const docTx = db.transaction('documents', 'readwrite');
-    const docStore = docTx.objectStore('documents');
-    const allDocs = await reqToPromise<StoredDocumentRecord[]>(docStore.getAll());
-    const knownDocIds = new Set<string>();
-    for (const doc of allDocs) {
-      knownDocIds.add(doc.id);
-      if (!doc.deletedAt && doc.status === 'parsing') {
-        docStore.put({
-          ...doc,
-          status: 'error',
-          errorMessage: 'Import was interrupted — tap Retry to re-convert.',
-          updatedAt: nowIso,
+          doc.id,
+          (rec) => !isSlideInActiveGeneration(rec, doc),
+        ).catch((err: unknown) => {
+          recordCleanupError(
+            `obsolete sweep (${doc.id}): ${err instanceof Error ? err.message : String(err)}`,
+          );
         });
       }
-    }
-    await txDone(docTx);
 
-    // Reconcile orphaned PDF blobs whose document record no longer exists (keep soft-deleted docs restorable).
-    const blobIds = await listPdfBlobIds();
-    for (const blobId of blobIds) {
-      if (!knownDocIds.has(blobId)) {
-        await deletePdfBlob(blobId);
+      const blobList = await listPdfBlobIdsDetailed();
+      if (blobList.ok) {
+        for (const blobId of blobList.ids) {
+          if (!knownDocIds.has(blobId) && !(await isDocumentImportLocked(blobId))) {
+            const del = await deletePdfBlobDetailed(blobId);
+            if (!del.ok) {
+              recordCleanupError(`orphan blob delete (${blobId}): ${del.reason}`);
+            }
+          }
+        }
+      } else {
+        recordCleanupError(`orphan blob list failed: ${blobList.reason}`);
       }
-    }
 
-    return recovered;
+      return recovered;
+    });
+
+    return locked.acquired ? locked.value : [];
   },
 
   async saveReadingProgress(
@@ -538,30 +980,21 @@ export const scrollRepository: ScrollRepository = {
     return rows
       .filter((bm) => !bm.deletedAt)
       .sort((a, b) =>
-        documentId
-          ? a.slideIndex - b.slideIndex
-          : b.createdAt.localeCompare(a.createdAt),
+        documentId ? a.slideIndex - b.slideIndex : b.createdAt.localeCompare(a.createdAt),
       );
   },
 
-  async toggleBookmark(
-    documentId,
-    slide,
-    slideIndex,
-    nowIso = new Date().toISOString(),
-  ) {
+  async toggleBookmark(documentId, slide, slideIndex, nowIso = new Date().toISOString()) {
     const db = await openIdb();
     const id = deriveBookmarkId(documentId, slide.id);
     const tx = db.transaction('bookmarks', 'readwrite');
     const store = tx.objectStore('bookmarks');
     const existing = await reqToPromise<Bookmark | undefined>(store.get(id));
-
     if (existing && !existing.deletedAt) {
       store.put({ ...existing, deletedAt: nowIso });
       await txDone(tx);
       return false;
     }
-
     store.put({
       id,
       documentId,
@@ -585,30 +1018,21 @@ export const scrollRepository: ScrollRepository = {
     return rows
       .filter((hl) => !hl.deletedAt)
       .sort((a, b) =>
-        documentId
-          ? a.slideIndex - b.slideIndex
-          : b.createdAt.localeCompare(a.createdAt),
+        documentId ? a.slideIndex - b.slideIndex : b.createdAt.localeCompare(a.createdAt),
       );
   },
 
-  async toggleHighlight(
-    documentId,
-    slide,
-    slideIndex,
-    nowIso = new Date().toISOString(),
-  ) {
+  async toggleHighlight(documentId, slide, slideIndex, nowIso = new Date().toISOString()) {
     const db = await openIdb();
     const id = deriveHighlightId(documentId, slide.id);
     const tx = db.transaction('highlights', 'readwrite');
     const store = tx.objectStore('highlights');
     const existing = await reqToPromise<Highlight | undefined>(store.get(id));
-
     if (existing && !existing.deletedAt) {
       store.put({ ...existing, deletedAt: nowIso });
       await txDone(tx);
       return false;
     }
-
     store.put({
       id,
       documentId,
@@ -632,19 +1056,11 @@ export const scrollRepository: ScrollRepository = {
     return rows
       .filter((n) => !n.deletedAt)
       .sort((a, b) =>
-        documentId
-          ? a.slideIndex - b.slideIndex
-          : b.updatedAt.localeCompare(a.updatedAt),
+        documentId ? a.slideIndex - b.slideIndex : b.updatedAt.localeCompare(a.updatedAt),
       );
   },
 
-  async upsertNote(
-    documentId,
-    slide,
-    slideIndex,
-    body,
-    nowIso = new Date().toISOString(),
-  ) {
+  async upsertNote(documentId, slide, slideIndex, body, nowIso = new Date().toISOString()) {
     const id = deriveNoteId(documentId, slide.id);
     const valid = SlideNoteSchema.parse({
       id,
@@ -686,17 +1102,36 @@ export const scrollRepository: ScrollRepository = {
       return createEmptyStats();
     }
     const parsed = ReadingStatsSchema.safeParse(row.value);
-    return parsed.success
-      ? normalizeStatsForDate(parsed.data)
-      : createEmptyStats();
+    if (!parsed.success) {
+      statsCorruptFlag = true;
+      return createEmptyStats();
+    }
+    statsCorruptFlag = false;
+    return normalizeStatsForDate(parsed.data);
   },
 
   async recordSlideRead() {
-    const current = await this.getStats();
-    const next = recordSlideReadStats(current);
     const db = await openIdb();
     const tx = db.transaction('prefs', 'readwrite');
-    tx.objectStore('prefs').put({ key: 'stats', value: next });
+    const store = tx.objectStore('prefs');
+    const row = await reqToPromise<{ key: string; value: ReadingStats } | undefined>(
+      store.get('stats'),
+    );
+    let current: ReadingStats;
+    if (!row) {
+      current = createEmptyStats();
+    } else {
+      const parsed = ReadingStatsSchema.safeParse(row.value);
+      if (!parsed.success) {
+        statsCorruptFlag = true;
+        current = createEmptyStats();
+      } else {
+        statsCorruptFlag = false;
+        current = normalizeStatsForDate(parsed.data);
+      }
+    }
+    const next = recordSlideReadStats(current);
+    store.put({ key: 'stats', value: next });
     await txDone(tx);
     return next;
   },
@@ -707,6 +1142,7 @@ export const scrollRepository: ScrollRepository = {
     const tx = db.transaction('prefs', 'readwrite');
     tx.objectStore('prefs').put({ key: 'stats', value: empty });
     await txDone(tx);
+    statsCorruptFlag = false;
     return empty;
   },
 
@@ -720,7 +1156,12 @@ export const scrollRepository: ScrollRepository = {
       return DEFAULT_READER_PREFS;
     }
     const parsed = ReaderPrefsSchema.safeParse(row.value);
-    return parsed.success ? parsed.data : DEFAULT_READER_PREFS;
+    if (!parsed.success) {
+      prefsCorruptFlag = true;
+      return DEFAULT_READER_PREFS;
+    }
+    prefsCorruptFlag = false;
+    return parsed.data;
   },
 
   async savePrefs(prefs: ReaderPrefs) {
@@ -729,6 +1170,7 @@ export const scrollRepository: ScrollRepository = {
     const tx = db.transaction('prefs', 'readwrite');
     tx.objectStore('prefs').put({ key: 'reader', value: valid });
     await txDone(tx);
+    prefsCorruptFlag = false;
   },
 
   async enqueueOutboxOp(op: OutboxOp) {

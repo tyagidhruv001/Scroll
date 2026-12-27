@@ -6,10 +6,12 @@ import {
   getPaginatedDisplayItems,
   resolveDisplayIndexByAnchor,
   type DisplaySlideItem,
+  type DocumentRevision,
 } from '../pagination/paginationEngine';
 
 export interface UseReaderPaginationParams {
   items: readonly FeedSlideItem[];
+  documentRevision?: DocumentRevision;
   initialIndex: number;
   windowWidth: number;
   fontScale: number;
@@ -32,6 +34,7 @@ export interface UseReaderPaginationResult {
  */
 export function useReaderPagination({
   items,
+  documentRevision,
   initialIndex,
   windowWidth,
   fontScale,
@@ -56,6 +59,7 @@ export function useReaderPagination({
     () =>
       getPaginatedDisplayItems({
         items,
+        documentRevision,
         windowWidth,
         viewportWidth,
         viewportHeight,
@@ -63,7 +67,7 @@ export function useReaderPagination({
         density,
         showRightRail,
       }),
-    [density, fontScale, items, showRightRail, viewportHeight, viewportWidth, windowWidth],
+    [density, documentRevision, fontScale, items, showRightRail, viewportHeight, viewportWidth, windowWidth],
   );
 
   const mappedInitialIndex = useMemo(() => {
