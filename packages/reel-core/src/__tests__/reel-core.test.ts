@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  analyzePageRegions,
   buildContentBlocks,
   cleanText,
   computeMedianFontSize,
@@ -11,7 +12,10 @@ import {
   normalizeHeaderFooterKey,
   normalizeUnicodeHyphens,
   reflowPagesToSlides,
+  reflowPagesWithAudit,
   repairHyphenation,
+  repaginateSlidesForViewport,
+  scoreRepeatedHeadersFooters,
   sortBlocksByReadingOrder,
   splitIntoSentences,
   splitOversizedBlock,
@@ -410,5 +414,117 @@ describe('@scroll/reel-core', () => {
     );
     expect(splitList.length).toBeGreaterThanOrEqual(2);
     expect(splitList.every((b) => b.type === 'list')).toBe(true);
+  });
+
+  it('F06: reconstructs 3-column layouts and full-width headings between 2-column and 3-column regions via DAG', () => {
+    const blocks: RawTextBlock[] = [
+      block('Front Banner', 30, 30, 540, 26, 20, true),
+      // 2-column region A
+      block('A-Right-1', 310, 80, 240, 20, 11),
+      block('A-Left-1', 30, 80, 240, 20, 11),
+      block('A-Left-2', 30, 110, 240, 20, 11),
+      block('A-Right-2', 310, 110, 240, 20, 11),
+      // Full-width mid-page heading
+      block('Mid Section Heading', 30, 160, 540, 24, 16, true),
+      // 3-column region B
+      block('B-Col3-1', 410, 210, 150, 20, 10),
+      block('B-Col1-1', 30, 210, 150, 20, 10),
+      block('B-Col2-1', 220, 210, 150, 20, 10),
+      block('B-Col1-2', 30, 240, 150, 20, 10),
+      block('B-Col2-2', 220, 240, 150, 20, 10),
+      block('B-Col3-2', 410, 240, 150, 20, 10),
+    ];
+
+    const regions = analyzePageRegions(blocks, 600);
+    expect(regions.some((r) => r.columnCount === 3)).toBe(true);
+    expect(regions.some((r) => r.columnCount === 2)).toBe(true);
+
+    const orderedTexts = sortBlocksByReadingOrder(blocks, 600).map((b) => b.text);
+    expect(orderedTexts).toEqual([
+      'Front Banner',
+      'A-Left-1',
+      'A-Left-2',
+      'A-Right-1',
+      'A-Right-2',
+      'Mid Section Heading',
+      'B-Col1-1',
+      'B-Col1-2',
+      'B-Col2-1',
+      'B-Col2-2',
+      'B-Col3-1',
+      'B-Col3-2',
+    ]);
+  });
+
+  it('F07: protects recurring bold textbook section titles and returns reversible removedBlocks audit', () => {
+    const pages: RawPageInput[] = [0, 1, 2, 3].map((pageIndex) => ({
+      pageIndex,
+      width: 600,
+      height: 800,
+      blocks: [
+        // True running header: small, top edge, exact same Y/X, volatile page number
+        block(`Journal Title — ${pageIndex + 1}`, 40, 18, 220, 12, 9, false),
+        // Recurring larger bold textbook section heading in upper band — MUST be kept!
+        block('Key Concept Review', 40, 62, 320, 22, 16, true),
+        block(`Unique body prose on page ${pageIndex + 1}.`, 40, 200, 520, 20, 12, false),
+      ],
+    }));
+
+    const scores = scoreRepeatedHeadersFooters(pages);
+    expect(scores.has(normalizeHeaderFooterKey('Journal Title — 1'))).toBe(true);
+    expect(scores.has(normalizeHeaderFooterKey('Key Concept Review'))).toBe(false);
+
+    const audit = reflowPagesWithAudit(pages, { documentId: 'doc_f07' });
+    expect(audit.removedBlocks.length).toBeGreaterThanOrEqual(4);
+    expect(audit.removedBlocks.every((r) => r.text.includes('Journal Title'))).toBe(true);
+    expect(audit.removedBlocks.every((r) => r.score >= 4.5 && r.reason.length > 0)).toBe(true);
+    const bodyAll = audit.slides.map((s) => `${s.heading ?? ''} ${s.body}`).join(' ');
+    expect(bodyAll).toContain('Key Concept Review');
+  });
+
+  it('F08 + F09: preserves source-tagged structured blocks and marks geometric tables uncertain', () => {
+    const rawBlocks: RawTextBlock[] = [
+      block('Results Overview', 40, 40, 300, 24, 18, true),
+      // Undelimited geometric 2x2 table (aligned X columns, baseline rows)
+      block('Model', 40, 120, 80, 16, 11, true),
+      block('Latency', 240, 120, 80, 16, 11, true),
+      block('Scroll', 40, 146, 80, 16, 11),
+      block('15 ms', 240, 146, 80, 16, 11),
+    ];
+
+    const ir = buildContentBlocks(rawBlocks, 11, true, 2);
+    expect(ir[0]?.id).toBe('2:0');
+    expect(ir[0]?.sourcePage).toBe(2);
+    const tbl = ir[1];
+    expect(tbl?.type).toBe('table');
+    if (tbl?.type === 'table') {
+      expect(tbl.tableConfidence).toBe('low');
+      expect(tbl.uncertain).toBe(true);
+      expect(tbl.tableRows).toEqual([
+        { cells: ['Model', 'Latency'] },
+        { cells: ['Scroll', '15 ms'] },
+      ]);
+    }
+
+    // Delimited table stays high confidence when column counts match
+    const delimited = buildContentBlocks(
+      [block('ColA | ColB\n1 | 2\n3 | 4', 40, 200, 200, 40, 11)],
+      11,
+      true,
+      0,
+    );
+    const dtbl = delimited[0];
+    expect(dtbl?.type === 'table' ? dtbl.tableConfidence : undefined).toBe('high');
+    expect(dtbl?.type === 'table' ? dtbl.uncertain : undefined).toBe(false);
+
+    // Structured blocks survive into ReelSlideOutput and paginate without re-parsing strings
+    const slides = reflowPagesToSlides(
+      [{ pageIndex: 2, width: 600, height: 800, blocks: rawBlocks }],
+      { documentId: 'doc_f08' },
+    );
+    expect(slides[0]?.blocks?.some((b) => b.type === 'table')).toBe(true);
+    const repacked = repaginateSlidesForViewport(slides, { charsPerLine: 50, maxLines: 14 });
+    expect(repacked[0]?.slide.body).toContain('Model | Latency');
+    expect(repacked[0]?.slide.body).toContain('Scroll | 15 ms');
   });
 });

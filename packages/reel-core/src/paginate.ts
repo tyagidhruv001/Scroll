@@ -5,7 +5,13 @@ import {
   splitIntoSentences,
   toDisplayTitleCase,
 } from './text';
-import type { ReelSlideAnchor, ReelSlideKind, ReelSlideVariant } from './types';
+import type {
+  ContentBlock,
+  ReelSlideAnchor,
+  ReelSlideKind,
+  ReelSlideVariant,
+  TableRow,
+} from './types';
 
 export interface PaginatableSlide {
   id: string;
@@ -15,6 +21,8 @@ export interface PaginatableSlide {
   chapterLabel?: string;
   heading?: string;
   body?: string;
+  /** Structured blocks preserved from reflow (preferred over string re-parsing when present). */
+  blocks?: ContentBlock[];
   summary?: string;
   imageUri?: string;
   anchor: ReelSlideAnchor;
@@ -37,7 +45,15 @@ export interface RepaginatedSlide<T extends PaginatableSlide = PaginatableSlide>
 type BodySegment =
   | { kind: 'heading'; text: string; level: 2 | 3 }
   | { kind: 'quote'; text: string }
-  | { kind: 'list'; items: string[] }
+  | { kind: 'list'; ordered: boolean; items: string[] }
+  | {
+      kind: 'table';
+      lines: string[];
+      tableRows?: TableRow[];
+      tableConfidence?: 'high' | 'low';
+      uncertain?: boolean;
+    }
+  | { kind: 'equation'; text: string }
   | { kind: 'mono'; lines: string[] }
   | { kind: 'compact'; lines: string[] }
   | { kind: 'paragraph'; text: string };
@@ -81,6 +97,77 @@ export function countWrappedLines(text: string, charsPerLine: number): number {
   return lines;
 }
 
+/**
+ * Converts preserved structured `ContentBlock[]` directly into pagination segments (F08/F09)
+ * without re-parsing formatted text strings.
+ */
+function segmentsFromStructuredBlocks(
+  blocks: readonly ContentBlock[],
+  skipTopHeadingText: string | undefined,
+): BodySegment[] {
+  const out: BodySegment[] = [];
+  let skippedTop = false;
+
+  for (const block of blocks) {
+    switch (block.type) {
+      case 'heading':
+        if (!skippedTop && skipTopHeadingText && block.text === skipTopHeadingText) {
+          skippedTop = true;
+          continue;
+        }
+        out.push({
+          kind: 'heading',
+          text: normalizeUnicodeHyphens(block.text),
+          level: block.level === 3 ? 3 : 2,
+        });
+        break;
+      case 'quote':
+        out.push({ kind: 'quote', text: normalizeUnicodeHyphens(block.text) });
+        break;
+      case 'list':
+        out.push({
+          kind: 'list',
+          ordered: block.ordered,
+          items: block.items.map((item, idx) =>
+            block.ordered
+              ? `${idx + 1}. ${normalizeUnicodeHyphens(item)}`
+              : `• ${normalizeUnicodeHyphens(item)}`,
+          ),
+        });
+        break;
+      case 'table':
+        out.push({
+          kind: 'table',
+          lines: block.rows.map((r) => normalizeUnicodeHyphens(r)),
+          tableRows: block.tableRows?.map((row) => ({
+            cells: row.cells.map((cell) => normalizeUnicodeHyphens(cell)),
+          })),
+          tableConfidence: block.tableConfidence,
+          uncertain: block.uncertain,
+        });
+        break;
+      case 'equation':
+        out.push({ kind: 'equation', text: normalizeUnicodeHyphens(block.text) });
+        break;
+      case 'toc':
+        out.push({
+          kind: 'compact',
+          lines: block.entries.map((e) => normalizeUnicodeHyphens(e)),
+        });
+        break;
+      case 'paragraph':
+        out.push({ kind: 'paragraph', text: normalizeUnicodeHyphens(block.text) });
+        break;
+      case 'image':
+        break;
+    }
+  }
+  return out;
+}
+
+/**
+ * Legacy fallback parser for previously persisted slides that only store formatted `body: string`.
+ */
 function parseBodySegments(rawBody: string): BodySegment[] {
   const chunks = rawBody
     .split(/\n{2,}/)
@@ -103,7 +190,8 @@ function parseBodySegments(rawBody: string): BodySegment[] {
     }
     const lines = chunk.split('\n').map((l) => l.trimEnd()).filter(Boolean);
     if (lines.length > 0 && lines.every((l) => /^(?:• |\d+\. )/.test(l.trim()))) {
-      segments.push({ kind: 'list', items: lines.map((l) => l.trim()) });
+      const ordered = lines.every((l) => /^\d+\. /.test(l.trim()));
+      segments.push({ kind: 'list', ordered, items: lines.map((l) => l.trim()) });
       continue;
     }
     const isTable = lines.some((l) => l.includes('|') || l.includes('\t'));
@@ -112,8 +200,12 @@ function parseBodySegments(rawBody: string): BodySegment[] {
       chunk.length <= 120 &&
       /[=∑∫√≈≠≤≥±∈∀∃]/.test(chunk) &&
       chunk.split(/\s+/).filter((w) => /^[A-Za-z]{4,}[.,;:!?]?$/.test(w)).length <= 2;
-    if (isTable || isEquation) {
-      segments.push({ kind: 'mono', lines });
+    if (isTable) {
+      segments.push({ kind: 'table', lines });
+      continue;
+    }
+    if (isEquation) {
+      segments.push({ kind: 'equation', text: chunk });
       continue;
     }
     if (lines.length >= 2) {
@@ -134,12 +226,98 @@ function formatSegment(seg: BodySegment): string {
       return `> ${seg.text}`;
     case 'list':
       return seg.items.join('\n');
+    case 'table':
+      return seg.lines.join('\n');
+    case 'equation':
+      return seg.text;
     case 'mono':
       return seg.lines.join('\n');
     case 'compact':
       return seg.lines.join('\n');
     case 'paragraph':
       return seg.text;
+  }
+}
+
+function segmentToContentBlock(
+  seg: BodySegment,
+  blockIndex: number,
+  sourcePage: number,
+): ContentBlock {
+  switch (seg.kind) {
+    case 'heading':
+      return {
+        type: 'heading',
+        text: seg.text,
+        level: seg.level,
+        isChapter: false,
+        fontSize: seg.level === 2 ? 18 : 15,
+        sourcePage,
+        sourceBlockIndex: blockIndex,
+        blockIndex,
+      };
+    case 'quote':
+      return {
+        type: 'quote',
+        text: seg.text,
+        sourcePage,
+        sourceBlockIndex: blockIndex,
+        blockIndex,
+      };
+    case 'list':
+      return {
+        type: 'list',
+        ordered: seg.ordered,
+        items: seg.items.map((item) => item.replace(/^(?:• |\d+\.\s*)/, '').trim()),
+        sourcePage,
+        sourceBlockIndex: blockIndex,
+        blockIndex,
+      };
+    case 'table':
+      return {
+        type: 'table',
+        rows: seg.lines,
+        ...(seg.tableRows ? { tableRows: seg.tableRows } : {}),
+        ...(seg.tableConfidence ? { tableConfidence: seg.tableConfidence } : {}),
+        ...(seg.uncertain !== undefined ? { uncertain: seg.uncertain } : {}),
+        sourcePage,
+        sourceBlockIndex: blockIndex,
+        blockIndex,
+      };
+    case 'equation':
+      return {
+        type: 'equation',
+        text: seg.text,
+        sourcePage,
+        sourceBlockIndex: blockIndex,
+        blockIndex,
+      };
+    case 'mono':
+      return {
+        type: 'table',
+        rows: seg.lines,
+        tableConfidence: 'low',
+        uncertain: true,
+        sourcePage,
+        sourceBlockIndex: blockIndex,
+        blockIndex,
+      };
+    case 'compact':
+      return {
+        type: 'toc',
+        entries: seg.lines,
+        sourcePage,
+        sourceBlockIndex: blockIndex,
+        blockIndex,
+      };
+    case 'paragraph':
+      return {
+        type: 'paragraph',
+        text: seg.text,
+        sourcePage,
+        sourceBlockIndex: blockIndex,
+        blockIndex,
+      };
   }
 }
 
@@ -162,12 +340,17 @@ function estimateSegmentLines(seg: BodySegment, cpl: number): number {
         seg.items.reduce((sum, item) => sum + countWrappedLines(item, cpl), 0) +
         Math.max(0, seg.items.length - 1) * LIST_ITEM_GAP_LINES
       );
+    case 'table':
     case 'mono': {
       const monoCpl = Math.max(12, Math.floor(cpl * 1.05));
       return (
         seg.lines.reduce((sum, line) => sum + countWrappedLines(line, monoCpl), 0) *
         MONO_LINE_SCALE
       );
+    }
+    case 'equation': {
+      const monoCpl = Math.max(12, Math.floor(cpl * 1.05));
+      return countWrappedLines(seg.text, monoCpl) * MONO_LINE_SCALE;
     }
     case 'compact': {
       const compactCpl = Math.max(12, Math.floor(cpl * 1.06));
@@ -317,6 +500,10 @@ export function repaginateSlidesForViewport<T extends PaginatableSlide>(
     if (curHeading || body) {
       const partIdx = pagePartCounter++;
       const singleSource = curSourceIds.length === 1;
+      const sourcePage = curTemplate.anchor.sourcePageIndex;
+      const blocks = curSegments.map((seg, idx) =>
+        segmentToContentBlock(seg, idx, sourcePage),
+      );
       const slide = {
         ...curTemplate,
         id: singleSource ? `${curTemplate.id}:v${partIdx}` : `${curTemplate.id}:m${partIdx}`,
@@ -325,6 +512,7 @@ export function repaginateSlidesForViewport<T extends PaginatableSlide>(
         chapterLabel: normalizeChapterLabel(curChapterLabel ?? curTemplate.chapterLabel),
         heading: curHeading,
         body,
+        blocks,
       } as T;
       out.push({
         slide,
@@ -465,15 +653,40 @@ export function repaginateSlidesForViewport<T extends PaginatableSlide>(
       return;
     }
 
-    if (seg.kind === 'list' || seg.kind === 'compact' || seg.kind === 'mono') {
+    if (seg.kind === 'equation') {
+      const cost = estimateSegmentLines(seg, cpl);
+      const gap = curSegments.length > 0 ? BLOCK_GAP_LINES : 0;
+      if (hasBuffer() && curUsedLines + gap + cost > maxLines) {
+        flush();
+      }
+      trackSource(source, sourceIndex);
+      curSegments.push(seg);
+      curUsedLines += (curSegments.length > 1 ? BLOCK_GAP_LINES : 0) + cost;
+      return;
+    }
+
+    if (
+      seg.kind === 'list' ||
+      seg.kind === 'compact' ||
+      seg.kind === 'mono' ||
+      seg.kind === 'table'
+    ) {
       let remainingLines = seg.kind === 'list' ? [...seg.items] : [...seg.lines];
+      let remainingRows =
+        seg.kind === 'table' && seg.tableRows && seg.tableRows.length === seg.lines.length
+          ? [...seg.tableRows]
+          : undefined;
       const lineScale =
-        seg.kind === 'compact' ? COMPACT_LINE_SCALE : seg.kind === 'mono' ? MONO_LINE_SCALE : 1;
+        seg.kind === 'compact'
+          ? COMPACT_LINE_SCALE
+          : seg.kind === 'mono' || seg.kind === 'table'
+            ? MONO_LINE_SCALE
+            : 1;
       const itemGap = seg.kind === 'list' ? LIST_ITEM_GAP_LINES : 0;
       const effCpl =
         seg.kind === 'compact'
           ? Math.max(12, Math.floor(cpl * 1.06))
-          : seg.kind === 'mono'
+          : seg.kind === 'mono' || seg.kind === 'table'
             ? Math.max(12, Math.floor(cpl * 1.05))
             : cpl;
 
@@ -499,13 +712,23 @@ export function repaginateSlidesForViewport<T extends PaginatableSlide>(
           head.push(remainingLines[0]!);
           rest.splice(0, 1);
         }
+        const headRows = remainingRows ? remainingRows.slice(0, head.length) : undefined;
+        remainingRows = remainingRows ? remainingRows.slice(head.length) : undefined;
         trackSource(source, sourceIndex);
         const pieceSeg: BodySegment =
           seg.kind === 'list'
-            ? { kind: 'list', items: head }
+            ? { kind: 'list', ordered: seg.ordered, items: head }
             : seg.kind === 'compact'
               ? { kind: 'compact', lines: head }
-              : { kind: 'mono', lines: head };
+              : seg.kind === 'table'
+                ? {
+                    kind: 'table',
+                    lines: head,
+                    ...(headRows ? { tableRows: headRows } : {}),
+                    ...(seg.tableConfidence ? { tableConfidence: seg.tableConfidence } : {}),
+                    ...(seg.uncertain !== undefined ? { uncertain: seg.uncertain } : {}),
+                  }
+                : { kind: 'mono', lines: head };
         curSegments.push(pieceSeg);
         curUsedLines += gap + estimateSegmentLines(pieceSeg, cpl);
         remainingLines = rest;
@@ -553,7 +776,12 @@ export function repaginateSlidesForViewport<T extends PaginatableSlide>(
       flush();
     }
 
-    const segments = rawBody ? parseBodySegments(rawBody) : [];
+    const segments =
+      source.blocks && source.blocks.length > 0
+        ? segmentsFromStructuredBlocks(source.blocks, sourceHeading)
+        : rawBody
+          ? parseBodySegments(rawBody)
+          : [];
 
     // Handle source slide's top heading.
     if (sourceHeading) {

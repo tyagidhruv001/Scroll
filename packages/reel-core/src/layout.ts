@@ -1,37 +1,369 @@
-import { normalizeHeaderFooterKey } from './text';
+import { computeMedianFontSize, normalizeHeaderFooterKey } from './text';
 import type { RawPageInput, RawTextBlock } from './types';
 
 export const HEADER_BAND_RATIO = 0.12;
 export const FOOTER_BAND_RATIO = 0.88;
 const Y_LINE_TOLERANCE = 6;
-
-function isFullWidthBlock(block: RawTextBlock, pageWidth: number): boolean {
-  if (pageWidth <= 0) {
-    return true;
-  }
-  return block.width >= pageWidth * 0.62;
-}
-
 const PAGE_REF_ONLY_PATTERN = /^(?:\d{1,5}|[ivxlcdm]{1,6}|p\.?\s*\d+)$/i;
 
-function isTwoColumnSplit(
-  leftCol: readonly RawTextBlock[],
-  rightCol: readonly RawTextBlock[],
-): boolean {
-  if (leftCol.length < 2 || rightCol.length < 2) {
-    return false;
+export interface LayoutRegionNode {
+  id: string;
+  x: number;
+  y: number;
+  right: number;
+  bottom: number;
+  columnCount: number;
+  blocks: RawTextBlock[];
+}
+
+export interface BoilerplateStats {
+  key: string;
+  score: number;
+  pagesSeen: number;
+  edgeConsistent: boolean;
+  reason: string;
+}
+
+function yxSort(a: RawTextBlock, b: RawTextBlock): number {
+  if (Math.abs(a.y - b.y) > Y_LINE_TOLERANCE) {
+    return a.y - b.y;
   }
-  // Avoid treating Table of Contents / Index pages (labels left, page numbers right) as 2-column prose.
-  const substantiveRight = rightCol.filter(
-    (b) => !PAGE_REF_ONLY_PATTERN.test(b.text.trim()),
-  );
-  return substantiveRight.length >= 2;
+  return a.x - b.x;
+}
+
+function boundsOf(blocks: readonly RawTextBlock[]) {
+  let x = Number.POSITIVE_INFINITY;
+  let y = Number.POSITIVE_INFINITY;
+  let right = Number.NEGATIVE_INFINITY;
+  let bottom = Number.NEGATIVE_INFINITY;
+  for (const b of blocks) {
+    x = Math.min(x, b.x);
+    y = Math.min(y, b.y);
+    right = Math.max(right, b.x + b.width);
+    bottom = Math.max(bottom, b.y + b.height);
+  }
+  return { x, y, right, bottom };
+}
+
+function isPageRefOnlyCluster(blocks: readonly RawTextBlock[]): boolean {
+  if (blocks.length === 0) return false;
+  return blocks.every((b) => PAGE_REF_ONLY_PATTERN.test(b.text.trim()));
 }
 
 /**
- * Sorts extracted PDF text blocks into natural reading order.
- * Detects 2-column splits via the page center gutter while keeping full-width
- * banners/titles above columns, full-width footnotes below columns, and TOC rows paired.
+ * Finds disjoint X-axis column intervals using interval projection (supports 2, 3, 4+
+ * columns, newspapers, magazines, and sidebars — zero hardcoded center=0.5 assumption).
+ */
+function isTabularGrid(columns: readonly (readonly RawTextBlock[])[], pageWidth: number): boolean {
+  if (columns.length < 2) {
+    return false;
+  }
+  const allShortSingleLine = columns.every((col) =>
+    col.every(
+      (b) =>
+        !b.text.includes('\n') &&
+        b.text.trim().length <= 48 &&
+        b.height <= Math.max(24, b.fontSize * 1.9) &&
+        b.width < pageWidth * 0.4,
+    ),
+  );
+  if (!allShortSingleLine) {
+    return false;
+  }
+  // Check whether rows align across at least 2 distinct columns on >= 2 Y baselines.
+  // Require strictly short cells (no prose paragraphs like "A-Left-1" / 3-col newspaper articles).
+  const firstCol = columns[0]!;
+  let alignedRows = 0;
+  for (const cell of firstCol) {
+    let matches = 1;
+    for (let c = 1; c < columns.length; c += 1) {
+      if (columns[c]!.some((other) => Math.abs(other.y - cell.y) <= Y_LINE_TOLERANCE)) {
+        matches += 1;
+      }
+    }
+    if (matches >= 2) {
+      alignedRows += 1;
+    }
+  }
+  // Tables typically have short cells aligned row-by-row with at least one numeric/metric value cell.
+  const allBlocks = columns.flat();
+  const shortWordCells = allBlocks.filter((b) => b.text.trim().split(/\s+/).length <= 3).length;
+  const hasValueCell = allBlocks.some((b) =>
+    /^(?:[$€£¥]?\d+(?:[.,]\d+)?%?(?:\s*[a-z]{1,4})?)$/i.test(b.text.trim()),
+  );
+  return alignedRows >= 2 && shortWordCells >= Math.ceil(allBlocks.length * 0.75) && hasValueCell;
+}
+
+function splitBandWithStrayBridges(
+  blocks: readonly RawTextBlock[],
+  pageWidth: number,
+): RawTextBlock[][] {
+  const direct = findColumnBuckets(blocks, pageWidth);
+  if (direct.length >= 2) {
+    return direct;
+  }
+  if (blocks.length < 5) {
+    return direct;
+  }
+  // If one narrow callout/note straddles the gutter between 2+ multi-block columns,
+  // separate it so the columns themselves don't collapse into row-major order.
+  for (let i = 0; i < blocks.length; i += 1) {
+    const candidate = blocks[i]!;
+    if (candidate.width >= pageWidth * 0.25) {
+      continue;
+    }
+    const rest = blocks.filter((_, idx) => idx !== i);
+    const split = findColumnBuckets(rest, pageWidth);
+    if (split.length >= 2 && split.every((c) => c.length >= 2)) {
+      return [split[0]!, [candidate], ...split.slice(1)];
+    }
+  }
+  return direct;
+}
+/**
+ * Finds disjoint X-axis column intervals using interval projection (supports 2, 3, 4+
+ * columns, newspapers, magazines, and sidebars — zero hardcoded center=0.5 assumption).
+ */
+function findColumnBuckets(
+  blocks: readonly RawTextBlock[],
+  pageWidth: number,
+): RawTextBlock[][] {
+  if (blocks.length <= 1 || pageWidth <= 0) {
+    return [[...blocks]];
+  }
+  const minGutter = Math.max(12, pageWidth * 0.025);
+  const intervals = blocks
+    .map((b) => ({ start: b.x, end: b.x + b.width, block: b }))
+    .sort((a, b) => a.start - b.start);
+
+  const clusters: Array<{ start: number; end: number; blocks: RawTextBlock[] }> = [];
+  for (const iv of intervals) {
+    const prev = clusters[clusters.length - 1];
+    if (!prev || iv.start > prev.end + minGutter) {
+      clusters.push({ start: iv.start, end: iv.end, blocks: [iv.block] });
+    } else {
+      prev.end = Math.max(prev.end, iv.end);
+      prev.blocks.push(iv.block);
+    }
+  }
+
+  if (clusters.length < 2) {
+    return [[...blocks]];
+  }
+
+  // Avoid treating TOC/Index rows (labels left, page numbers right) as vertical columns.
+  const lastCluster = clusters[clusters.length - 1]!;
+  if (clusters.length === 2 && isPageRefOnlyCluster(lastCluster.blocks)) {
+    return [[...blocks]];
+  }
+
+  // Avoid transposing geometric tables into column-major order.
+  const cols = clusters.map((c) => c.blocks);
+  if (isTabularGrid(cols, pageWidth)) {
+    return [[...blocks]];
+  }
+
+  return cols;
+}
+
+/**
+ * Splits a set of blocks into horizontal bands whenever full-width elements
+ * (headings, banners, wide figures, footnotes) span cleanly above/below column clusters.
+ */
+function splitIntoHorizontalBands(
+  blocks: readonly RawTextBlock[],
+  pageWidth: number,
+): RawTextBlock[][] {
+  if (blocks.length <= 1 || pageWidth <= 0) {
+    return [[...blocks]];
+  }
+
+  const fullWidthThreshold = pageWidth * 0.62;
+  const sorted = [...blocks].sort(yxSort);
+  const bands: RawTextBlock[][] = [];
+  let currentColumnPool: RawTextBlock[] = [];
+
+  const flushColumnPool = () => {
+    if (currentColumnPool.length === 0) return;
+    // Also split column pool whenever an unambiguous horizontal whitespace gap separates regions
+    // (e.g., 2-column abstract above 3-column body with no full-width heading in between).
+    const ySorted = [...currentColumnPool].sort(yxSort);
+    const intervals: Array<{ start: number; end: number; blocks: RawTextBlock[] }> = [];
+    for (const b of ySorted) {
+      const prev = intervals[intervals.length - 1];
+      const bEnd = b.y + Math.max(b.height, b.fontSize);
+      if (!prev || b.y > prev.end + Y_LINE_TOLERANCE) {
+        intervals.push({ start: b.y, end: bEnd, blocks: [b] });
+      } else {
+        prev.end = Math.max(prev.end, bEnd);
+        prev.blocks.push(b);
+      }
+    }
+    let group: RawTextBlock[] = [];
+    let prevColCount = 0;
+    for (const iv of intervals) {
+      const ivCols = findColumnBuckets(iv.blocks, pageWidth).length;
+      if (group.length > 0 && ivCols !== prevColCount && iv.blocks.length >= 2) {
+        bands.push(group);
+        group = [...iv.blocks];
+        prevColCount = ivCols;
+      } else {
+        group.push(...iv.blocks);
+        prevColCount = Math.max(prevColCount, ivCols);
+      }
+    }
+    if (group.length > 0) {
+      bands.push(group);
+    }
+    currentColumnPool = [];
+  };
+
+  for (const block of sorted) {
+    const isSpanning = block.width >= fullWidthThreshold;
+    if (isSpanning) {
+      flushColumnPool();
+      bands.push([block]);
+    } else {
+      currentColumnPool.push(block);
+    }
+  }
+  flushColumnPool();
+  return bands;
+}
+
+/**
+ * Builds a directed acyclic region graph (top-to-bottom + left-to-right column edges)
+ * and resolves reading order via Kahn's topological sort with deterministic spatial tie-breaking.
+ */
+export function analyzePageRegions(
+  blocks: readonly RawTextBlock[],
+  pageWidth: number,
+): LayoutRegionNode[] {
+  if (blocks.length === 0) {
+    return [];
+  }
+
+  const bands = splitIntoHorizontalBands(blocks, pageWidth);
+  const nodes: LayoutRegionNode[] = [];
+  let seq = 0;
+
+  for (const band of bands) {
+    const columns = splitBandWithStrayBridges(band, pageWidth);
+    if (columns.length === 1) {
+      const sorted = [...columns[0]!].sort(yxSort);
+      const b = boundsOf(sorted);
+      nodes.push({
+        id: `r${seq++}`,
+        x: b.x,
+        y: b.y,
+        right: b.right,
+        bottom: b.bottom,
+        columnCount: 1,
+        blocks: sorted,
+      });
+      continue;
+    }
+
+    for (const col of columns) {
+      // Allow nested spanning sub-headings within a column region via recursion if large enough.
+      const sorted = [...col].sort(yxSort);
+      const b = boundsOf(sorted);
+      nodes.push({
+        id: `r${seq++}`,
+        x: b.x,
+        y: b.y,
+        right: b.right,
+        bottom: b.bottom,
+        columnCount: columns.length,
+        blocks: sorted,
+      });
+    }
+  }
+
+  // Construct DAG edges:
+  // - Strict vertical separation: A completely above B -> A before B
+  // - Same vertical band (side-by-side columns/sidebars): A strictly left of B -> A before B
+  const n = nodes.length;
+  const adj: number[][] = Array.from({ length: n }, () => []);
+  const indegree = new Array<number>(n).fill(0);
+
+  for (let i = 0; i < n; i += 1) {
+    const a = nodes[i]!;
+    for (let j = 0; j < n; j += 1) {
+      if (i === j) continue;
+      const b = nodes[j]!;
+      const strictlyAbove = a.bottom <= b.y + Y_LINE_TOLERANCE;
+      const overlapsVertically =
+        Math.min(a.bottom, b.bottom) > Math.max(a.y, b.y) - Y_LINE_TOLERANCE;
+      const strictlyLeft = a.right <= b.x + 4;
+
+      if (strictlyAbove || (overlapsVertically && strictlyLeft && !strictlyAbove && b.bottom > a.y - Y_LINE_TOLERANCE)) {
+        // Avoid adding opposite edge if A and B overlap vertically and B is not strictly above A.
+        if (!strictlyAbove && b.bottom <= a.y + Y_LINE_TOLERANCE) {
+          continue;
+        }
+        adj[i]!.push(j);
+        indegree[j] = (indegree[j] ?? 0) + 1;
+      }
+    }
+  }
+
+  // Kahn's topological sort with spatial tie-break (x first within same vertical band, else y).
+  const ordered: LayoutRegionNode[] = [];
+  const emitted = new Set<number>();
+
+  while (ordered.length < n) {
+    const ready: number[] = [];
+    for (let i = 0; i < n; i += 1) {
+      if (!emitted.has(i) && (indegree[i] ?? 0) === 0) {
+        ready.push(i);
+      }
+    }
+
+    let pick: number;
+    if (ready.length > 0) {
+      ready.sort((ia, ib) => {
+        const a = nodes[ia]!;
+        const b = nodes[ib]!;
+        const sameBand =
+          Math.min(a.bottom, b.bottom) > Math.max(a.y, b.y) + Y_LINE_TOLERANCE;
+        if (sameBand) {
+          return a.x - b.x || a.y - b.y;
+        }
+        return a.y - b.y || a.x - b.x;
+      });
+      pick = ready[0]!;
+    } else {
+      // Deterministic cycle-breaker for overlapping floating boxes.
+      let best = -1;
+      for (let i = 0; i < n; i += 1) {
+        if (emitted.has(i)) continue;
+        if (best === -1) {
+          best = i;
+        } else {
+          const a = nodes[i]!;
+          const b = nodes[best]!;
+          if (a.y < b.y || (a.y === b.y && a.x < b.x)) {
+            best = i;
+          }
+        }
+      }
+      pick = best;
+    }
+
+    emitted.add(pick);
+    ordered.push(nodes[pick]!);
+    for (const nxt of adj[pick]!) {
+      indegree[nxt] = Math.max(0, (indegree[nxt] ?? 0) - 1);
+    }
+  }
+
+  return ordered;
+}
+
+/**
+ * Region-graph reading-order sort supporting 1, 2, 3+ columns, full-width headings
+ * between column sections, newspapers, magazines, sidebars, and paired TOC rows.
  */
 export function sortBlocksByReadingOrder(
   blocks: readonly RawTextBlock[],
@@ -40,73 +372,35 @@ export function sortBlocksByReadingOrder(
   if (blocks.length <= 1 || pageWidth <= 0) {
     return [...blocks];
   }
+  return analyzePageRegions(blocks, pageWidth).flatMap((region) => region.blocks);
+}
 
-  const centerX = pageWidth * 0.5;
-  const narrow = blocks.filter((b) => !isFullWidthBlock(b, pageWidth));
-
-  const leftCol = narrow.filter((b) => b.x + b.width * 0.5 < centerX && b.x + b.width <= pageWidth * 0.56);
-  const leftSet = new Set(leftCol);
-  const rightCol = narrow.filter((b) => !leftSet.has(b) && b.x >= pageWidth * 0.44);
-
-  const hasTwoColumns = isTwoColumnSplit(leftCol, rightCol);
-
-  const yxSort = (a: RawTextBlock, b: RawTextBlock): number => {
-    if (Math.abs(a.y - b.y) > Y_LINE_TOLERANCE) {
-      return a.y - b.y;
-    }
-    return a.x - b.x;
-  };
-
-  if (!hasTwoColumns) {
-    return [...blocks].sort(yxSort);
-  }
-
-  const rightSet = new Set(rightCol);
-  const colTop = Math.min(...leftCol.map((b) => b.y), ...rightCol.map((b) => b.y));
-  const colBottom = Math.max(
-    ...leftCol.map((b) => b.y + b.height),
-    ...rightCol.map((b) => b.y + b.height),
-  );
-
-  const headerBand: RawTextBlock[] = [];
-  const footerBand: RawTextBlock[] = [];
-  const middleOther: RawTextBlock[] = [];
-
-  for (const block of blocks) {
-    if (leftSet.has(block) || rightSet.has(block)) {
-      continue;
-    }
-    if (block.y + block.height <= colTop + Y_LINE_TOLERANCE) {
-      headerBand.push(block);
-    } else if (block.y >= colBottom - Y_LINE_TOLERANCE) {
-      footerBand.push(block);
-    } else {
-      middleOther.push(block);
-    }
-  }
-
-  return [
-    ...headerBand.sort(yxSort),
-    ...leftCol.sort(yxSort),
-    ...middleOther.sort(yxSort),
-    ...rightCol.sort(yxSort),
-    ...footerBand.sort(yxSort),
-  ];
+interface CandidateOccurrence {
+  pageIndex: number;
+  yRatio: number;
+  xRatio: number;
+  fontSize: number;
+  isBold: boolean;
+  text: string;
 }
 
 /**
- * Finds normalized running header/footer strings that repeat across at least
- * half of all pages (minimum 2 pages), ignoring volatile digits like page numbers.
+ * Multi-signal boilerplate analyzer (F07):
+ * Evaluates edge distance, font size vs. document median, font weight, Y/X position
+ * consistency, repetition ratio, and prose length so recurring textbook section headings
+ * are NOT misclassified as running headers/footers.
  */
-export function detectRepeatedHeadersFooters(
+export function scoreRepeatedHeadersFooters(
   pages: readonly RawPageInput[],
-): Set<string> {
-  const repeated = new Set<string>();
+): Map<string, BoilerplateStats> {
+  const result = new Map<string, BoilerplateStats>();
   if (pages.length < 2) {
-    return repeated;
+    return result;
   }
 
-  const pageCounts = new Map<string, Set<number>>();
+  const allSizes = pages.flatMap((p) => p.blocks.map((b) => b.fontSize));
+  const medianFont = computeMedianFontSize(allSizes);
+  const byKey = new Map<string, CandidateOccurrence[]>();
 
   for (const page of pages) {
     if (page.height <= 0) {
@@ -124,20 +418,106 @@ export function detectRepeatedHeadersFooters(
       if (key.length < 2) {
         continue;
       }
-      let pagesSeen = pageCounts.get(key);
-      if (!pagesSeen) {
-        pagesSeen = new Set<number>();
-        pageCounts.set(key, pagesSeen);
+      let list = byKey.get(key);
+      if (!list) {
+        list = [];
+        byKey.set(key, list);
       }
-      pagesSeen.add(page.pageIndex);
+      list.push({
+        pageIndex: page.pageIndex,
+        yRatio: block.y / page.height,
+        xRatio: page.width > 0 ? block.x / page.width : 0,
+        fontSize: block.fontSize,
+        isBold: Boolean(block.isBold),
+        text: block.text.trim(),
+      });
     }
   }
 
-  const threshold = Math.max(2, Math.ceil(pages.length * 0.5));
-  for (const [key, seen] of pageCounts.entries()) {
-    if (seen.size >= threshold) {
-      repeated.add(key);
+  const minPages = Math.max(2, Math.ceil(pages.length * 0.5));
+  for (const [key, occs] of byKey.entries()) {
+    const distinctPages = new Set(occs.map((o) => o.pageIndex)).size;
+    if (distinctPages < minPages) {
+      continue;
+    }
+
+    const avgYRatio = occs.reduce((s, o) => s + o.yRatio, 0) / occs.length;
+    const minY = Math.min(...occs.map((o) => o.yRatio));
+    const maxY = Math.max(...occs.map((o) => o.yRatio));
+    const minX = Math.min(...occs.map((o) => o.xRatio));
+    const maxX = Math.max(...occs.map((o) => o.xRatio));
+    const avgFont = occs.reduce((s, o) => s + o.fontSize, 0) / occs.length;
+    const boldRatio = occs.filter((o) => o.isBold).length / occs.length;
+    const avgLen = occs.reduce((s, o) => s + o.text.length, 0) / occs.length;
+    const hasMarker = occs.some((o) => /\bpage\b|[—–|·•]|\d+/i.test(o.text));
+
+    let score = 0;
+    const reasons: string[] = [];
+
+    // Repetition ratio
+    const repRatio = distinctPages / pages.length;
+    score += repRatio >= 0.75 ? 3 : 2;
+    reasons.push(`repeats on ${distinctPages}/${pages.length} pages`);
+
+    // Edge proximity
+    if (avgYRatio <= 0.06 || avgYRatio >= 0.92) {
+      score += 2.5;
+      reasons.push('page-edge band');
+    } else {
+      score += 1;
+    }
+
+    // Y / X positional consistency
+    const edgeConsistent = maxY - minY <= 0.025;
+    if (edgeConsistent) {
+      score += 2;
+      reasons.push('consistent Y');
+    }
+    if (maxX - minX <= 0.04) {
+      score += 1;
+      reasons.push('aligned X');
+    }
+
+    // Typography guard: protect larger / bold recurring section titles in textbooks!
+    if (avgFont <= medianFont * 0.92) {
+      score += 2;
+      reasons.push('smaller than body');
+    } else if (avgFont >= medianFont * 1.15) {
+      score -= 3.5;
+      reasons.push('larger heading font');
+    }
+    if (boldRatio >= 0.5 && avgFont >= medianFont * 0.95) {
+      score -= 2;
+      reasons.push('bold heading weight');
+    }
+
+    if (hasMarker) {
+      score += 1;
+    }
+    if (avgLen > 96) {
+      score -= 3;
+    }
+
+    if (score >= 4.5) {
+      result.set(key, {
+        key,
+        score: Number(score.toFixed(2)),
+        pagesSeen: distinctPages,
+        edgeConsistent,
+        reason: reasons.join(', '),
+      });
     }
   }
-  return repeated;
+
+  return result;
+}
+
+/**
+ * Returns the set of normalized header/footer boilerplate keys classified by
+ * multi-signal scoring (kept backwards-compatible for existing callers & tests).
+ */
+export function detectRepeatedHeadersFooters(
+  pages: readonly RawPageInput[],
+): Set<string> {
+  return new Set(scoreRepeatedHeadersFooters(pages).keys());
 }

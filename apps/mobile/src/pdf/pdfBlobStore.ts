@@ -10,6 +10,10 @@ export async function getPdfBlob(_documentId: string): Promise<Blob | null> {
   return null;
 }
 
+export async function listPdfBlobIds(): Promise<string[]> {
+  return [];
+}
+
 export async function deletePdfBlob(_documentId: string): Promise<void> {
   // No-op on native.
 }

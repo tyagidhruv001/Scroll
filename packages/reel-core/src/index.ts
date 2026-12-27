@@ -21,6 +21,7 @@ export function hasPdfMagicBytes(header: Uint8Array): boolean {
 }
 
 export type {
+  BlockSourceMeta,
   ContentBlock,
   EquationBlock,
   HeadingBlock,
@@ -35,7 +36,9 @@ export type {
   ReelSlideOutput,
   ReelSlideVariant,
   ReflowOptions,
+  RemovedBoilerplateBlock,
   TableBlock,
+  TableRow,
   TocBlock,
 } from './types';
 
@@ -49,9 +52,12 @@ export {
 export {
   FOOTER_BAND_RATIO,
   HEADER_BAND_RATIO,
+  analyzePageRegions,
   detectRepeatedHeadersFooters,
+  scoreRepeatedHeadersFooters,
   sortBlocksByReadingOrder,
 } from './layout';
+export type { BoilerplateStats, LayoutRegionNode } from './layout';
 export {
   cleanText,
   computeMedianFontSize,
@@ -66,8 +72,12 @@ export {
   toDisplayTitleCase,
   truncateAtWordBoundary,
 } from './text';
-export { createStreamingReflow, reflowPagesToSlides } from './chunker';
-export type { StreamingReflowProcessor } from './chunker';
+export {
+  createStreamingReflow,
+  reflowPagesToSlides,
+  reflowPagesWithAudit,
+} from './chunker';
+export type { ReflowAuditResult, StreamingReflowProcessor } from './chunker';
 export { countWrappedLines, repaginateSlidesForViewport } from './paginate';
 export type {
   PaginatableSlide,

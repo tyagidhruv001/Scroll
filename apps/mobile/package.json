@@ -8,9 +8,10 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "web": "expo start --web",
-    "export:web": "expo export --platform web && node scripts/stamp-sw.mjs dist",
+    "build:pdf-worker": "node scripts/build-pdf-worker.mjs",
+    "export:web": "node scripts/build-pdf-worker.mjs && expo export --platform web && node scripts/stamp-sw.mjs dist",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run --passWithNoTests && node scripts/test-sw.mjs"
   },
   "dependencies": {
     "@legendapp/state": "2.1.15",

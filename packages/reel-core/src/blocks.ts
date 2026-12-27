@@ -5,7 +5,131 @@ import {
   repairHyphenation,
   splitIntoSentences,
 } from './text';
-import type { ContentBlock, ListBlock, RawTextBlock, TocBlock } from './types';
+import type {
+  ContentBlock,
+  ListBlock,
+  RawTextBlock,
+  TableBlock,
+  TableRow,
+  TocBlock,
+} from './types';
+
+function makeSourceMeta(sourcePage: number | undefined, blockIndex: number) {
+  return sourcePage !== undefined
+    ? { id: `${sourcePage}:${blockIndex}`, sourcePage, sourceBlockIndex: blockIndex }
+    : { sourceBlockIndex: blockIndex };
+}
+
+function parseDelimitedRow(line: string): TableRow {
+  const cells = line.includes('|')
+    ? line.split('|').map((c) => c.trim())
+    : line.split('\t').map((c) => c.trim());
+  return { cells };
+}
+
+/**
+ * Attempts geometric table reconstruction (F09) on consecutive undelimited blocks
+ * sharing baseline rows across >= 2 aligned columns.
+ * Always marks inferred tables `tableConfidence: 'low'` and `uncertain: true`.
+ */
+function tryReconstructGeometricTable(
+  rawBlocks: readonly RawTextBlock[],
+  startIndex: number,
+  sourcePage: number | undefined,
+): { block: TableBlock; consumed: number } | null {
+  const rowGroups: Array<{ y: number; cells: RawTextBlock[] }> = [];
+  let cursor = startIndex;
+
+  while (cursor < rawBlocks.length) {
+    const first = rawBlocks[cursor]!;
+    const firstText = cleanText(first.text);
+    if (!firstText || firstText.includes('\n') || firstText.length > 64) {
+      break;
+    }
+    const tol = Math.max(4, first.fontSize * 0.45);
+    const cells: RawTextBlock[] = [first];
+    let probe = cursor + 1;
+    while (probe < rawBlocks.length) {
+      const next = rawBlocks[probe]!;
+      const nextText = cleanText(next.text);
+      if (
+        !nextText ||
+        nextText.includes('\n') ||
+        nextText.length > 64 ||
+        Math.abs(next.y - first.y) > tol
+      ) {
+        break;
+      }
+      cells.push(next);
+      probe += 1;
+    }
+    if (cells.length < 2) {
+      break;
+    }
+    // Require genuine horizontal separation between cells (avoid split prose phrases).
+    cells.sort((a, b) => a.x - b.x);
+    let separated = true;
+    for (let i = 1; i < cells.length; i += 1) {
+      const gap = cells[i]!.x - (cells[i - 1]!.x + cells[i - 1]!.width);
+      if (gap < Math.max(10, first.fontSize * 0.8)) {
+        separated = false;
+        break;
+      }
+    }
+    if (!separated) {
+      break;
+    }
+    rowGroups.push({ y: first.y, cells });
+    cursor = probe;
+  }
+
+  if (rowGroups.length < 2) {
+    return null;
+  }
+
+  // Cluster column X starts across rows (within 18 units).
+  const colAnchors: number[] = [];
+  for (const row of rowGroups) {
+    for (const cell of row.cells) {
+      if (!colAnchors.some((ax) => Math.abs(ax - cell.x) <= 18)) {
+        colAnchors.push(cell.x);
+      }
+    }
+  }
+  colAnchors.sort((a, b) => a - b);
+  if (colAnchors.length < 2) {
+    return null;
+  }
+
+  const tableRows: TableRow[] = rowGroups.map((row) => {
+    const slots = new Array<string>(colAnchors.length).fill('');
+    for (const cell of row.cells) {
+      let bestCol = 0;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (let c = 0; c < colAnchors.length; c += 1) {
+        const d = Math.abs(colAnchors[c]! - cell.x);
+        if (d < bestDist) {
+          bestDist = d;
+          bestCol = c;
+        }
+      }
+      const txt = cleanText(cell.text);
+      slots[bestCol] = slots[bestCol] ? `${slots[bestCol]} ${txt}` : txt;
+    }
+    return { cells: slots };
+  });
+
+  const block: TableBlock = {
+    type: 'table',
+    rows: tableRows.map((r) => r.cells.join(' | ')),
+    tableRows,
+    tableConfidence: 'low',
+    uncertain: true,
+    blockIndex: startIndex,
+    ...makeSourceMeta(sourcePage, startIndex),
+  };
+  return { block, consumed: cursor - startIndex };
+}
 
 const UNORDERED_LIST_PATTERN = /^(?:[•◦▪‣∙·\-*–—]\s+)(.+)$/;
 const ORDERED_LIST_PATTERN = /^(?:\d+[.)]\s+|\([a-z0-9]+\)\s+)(.+)$/i;
@@ -80,12 +204,14 @@ function isQuoteText(text: string): boolean {
 
 /**
  * Classifies filtered raw PDF blocks into a typed structural IR (`ContentBlock[]`),
- * coalescing consecutive list items and preserving paragraph/table/quote/equation roles.
+ * preserving source page/block IDs, coalescing consecutive lists & TOC rows, and
+ * reconstructing delimited (`high` confidence) and geometric (`low` / `uncertain`) tables.
  */
 export function buildContentBlocks(
   rawBlocks: readonly RawTextBlock[],
   medianFontSize: number,
   fixHyphens: boolean,
+  sourcePage?: number,
 ): ContentBlock[] {
   const blocks: ContentBlock[] = [];
   let prevRawY = Number.NaN;
@@ -118,8 +244,28 @@ export function buildContentBlocks(
         .split('\n')
         .map((r) => r.trim())
         .filter(Boolean);
-      blocks.push({ type: 'table', rows, blockIndex });
+      const tableRows = rows.map(parseDelimitedRow);
+      const colCounts = new Set(tableRows.map((r) => r.cells.length));
+      blocks.push({
+        type: 'table',
+        rows,
+        tableRows,
+        tableConfidence: colCounts.size === 1 ? 'high' : 'low',
+        uncertain: colCounts.size > 1,
+        blockIndex,
+        ...makeSourceMeta(sourcePage, blockIndex),
+      });
       continue;
+    }
+
+    // Attempt geometric table detection on undelimited row/column cells (skip TOC rows).
+    if (!isStrongTocEntry(cleaned) && !isCandidateTocEntry(cleaned)) {
+      const geoTable = tryReconstructGeometricTable(rawBlocks, blockIndex, sourcePage);
+      if (geoTable) {
+        blocks.push(geoTable.block);
+        blockIndex += geoTable.consumed - 1;
+        continue;
+      }
     }
 
     // Check multi-line list inside a single raw block before collapsing newlines.
@@ -144,7 +290,13 @@ export function buildContentBlocks(
       if (prevBlock && prevBlock.type === 'list' && prevBlock.ordered === ordered) {
         prevBlock.items.push(...items);
       } else {
-        blocks.push({ type: 'list', ordered, items, blockIndex });
+        blocks.push({
+          type: 'list',
+          ordered,
+          items,
+          blockIndex,
+          ...makeSourceMeta(sourcePage, blockIndex),
+        });
       }
       continue;
     }
@@ -162,7 +314,12 @@ export function buildContentBlocks(
       if (prevBlock && prevBlock.type === 'toc') {
         prevBlock.entries.push(entry);
       } else {
-        blocks.push({ type: 'toc', entries: [entry], blockIndex });
+        blocks.push({
+          type: 'toc',
+          entries: [entry],
+          blockIndex,
+          ...makeSourceMeta(sourcePage, blockIndex),
+        });
       }
       continue;
     }
@@ -181,6 +338,7 @@ export function buildContentBlocks(
         isChapter,
         fontSize: raw.fontSize,
         blockIndex,
+        ...makeSourceMeta(sourcePage, blockIndex),
       });
       continue;
     }
@@ -192,7 +350,12 @@ export function buildContentBlocks(
       if (prevBlock && prevBlock.type === 'toc') {
         prevBlock.entries.push(...entries);
       } else {
-        blocks.push({ type: 'toc', entries, blockIndex });
+        blocks.push({
+          type: 'toc',
+          entries,
+          blockIndex,
+          ...makeSourceMeta(sourcePage, blockIndex),
+        });
       }
       continue;
     }
@@ -216,23 +379,39 @@ export function buildContentBlocks(
           type: 'toc',
           entries: [normalizeDotLeaders(prevBlock.text), entry],
           blockIndex: prevBlock.blockIndex,
+          ...makeSourceMeta(sourcePage, prevBlock.blockIndex),
         };
         continue;
       }
     }
 
     if (isEquationText(normalized)) {
-      blocks.push({ type: 'equation', text: normalized, blockIndex });
+      blocks.push({
+        type: 'equation',
+        text: normalized,
+        blockIndex,
+        ...makeSourceMeta(sourcePage, blockIndex),
+      });
       continue;
     }
 
     if (isQuoteText(normalized)) {
       const text = normalized.startsWith('> ') ? normalized.slice(2).trim() : normalized;
-      blocks.push({ type: 'quote', text, blockIndex });
+      blocks.push({
+        type: 'quote',
+        text,
+        blockIndex,
+        ...makeSourceMeta(sourcePage, blockIndex),
+      });
       continue;
     }
 
-    blocks.push({ type: 'paragraph', text: normalized, blockIndex });
+    blocks.push({
+      type: 'paragraph',
+      text: normalized,
+      blockIndex,
+      ...makeSourceMeta(sourcePage, blockIndex),
+    });
   }
 
   return blocks;

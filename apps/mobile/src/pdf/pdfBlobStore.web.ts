@@ -16,22 +16,55 @@ interface PdfBlobRow {
 
 let blobDbPromise: Promise<IDBDatabase> | null = null;
 
-function openBlobDb(): Promise<IDBDatabase> {
+export function openBlobDb(): Promise<IDBDatabase> {
   if (blobDbPromise) {
     return blobDbPromise;
   }
-  blobDbPromise = new Promise((resolve, reject) => {
-    const req = indexedDB.open(BLOB_DB_NAME, BLOB_DB_VERSION);
+  const pending = new Promise<IDBDatabase>((resolve, reject) => {
+    let req: IDBOpenDBRequest;
+    try {
+      req = indexedDB.open(BLOB_DB_NAME, BLOB_DB_VERSION);
+    } catch (err) {
+      reject(err);
+      return;
+    }
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(BLOB_STORE)) {
         db.createObjectStore(BLOB_STORE, { keyPath: 'documentId' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error('PDF blob store failed to open.'));
+    req.onblocked = () => {
+      reject(new Error('PDF blob store upgrade blocked by another open tab.'));
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        if (blobDbPromise === pending) {
+          blobDbPromise = null;
+        }
+      };
+      db.onclose = () => {
+        if (blobDbPromise === pending) {
+          blobDbPromise = null;
+        }
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      reject(req.error ?? new Error('PDF blob store failed to open.'));
+    };
+  }).catch((err: unknown) => {
+    // Reset cached promise on EVERY failure path so retries can recover cleanly (F10).
+    if (blobDbPromise === pending) {
+      blobDbPromise = null;
+    }
+    throw err;
   });
-  return blobDbPromise;
+
+  blobDbPromise = pending;
+  return pending;
 }
 
 function txComplete(tx: IDBTransaction): Promise<void> {
@@ -87,6 +120,21 @@ export async function getPdfBlob(documentId: string): Promise<Blob | null> {
     return null;
   } catch {
     return null;
+  }
+}
+
+export async function listPdfBlobIds(): Promise<string[]> {
+  try {
+    const db = await openBlobDb();
+    const tx = db.transaction(BLOB_STORE, 'readonly');
+    const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+      const req = tx.objectStore(BLOB_STORE).getAllKeys();
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error ?? new Error('Failed to list PDF blob keys.'));
+    });
+    return keys.map((k) => String(k));
+  } catch {
+    return [];
   }
 }
 

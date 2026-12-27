@@ -1,42 +1,48 @@
-import { PDF_SECURITY_LIMITS, SlideSchema, type Slide } from '@scroll/contracts';
-import { createStreamingReflow } from '@scroll/reel-core';
+import { PDF_SECURITY_LIMITS } from '@scroll/contracts';
 import type { ExtractPdfOptions, ExtractPdfResult } from './extractPdf';
-import {
-  AbortError,
-  createRangeDocumentOptions,
-  loadPdfJs,
-  raceWithSignal,
-  type PdfJsDocLike,
-  type PdfJsLoadingTaskLike,
-} from './loadPdfJs.web';
-import { convertPdfJsTextContentToPage } from './pdfjsAdapter';
 import { WEB_PDF_BUDGET } from './webMemoryBudget';
+import type { PdfWorkerMessage, PdfWorkerRequest } from './workerProtocol';
 
-const TOTAL_TIMEOUT_MS = WEB_PDF_BUDGET.totalProcessingTimeoutMs;
-const LOADER_TIMEOUT_MS = 15_000;
-const DOC_CLEANUP_INTERVAL = 10;
+const CANCEL_MSG_GRACE_NOTE = 'terminate';
+let jobCounter = 0;
 
-function yieldToBrowser(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+function nextJobId(): string {
+  jobCounter += 1;
+  return `pdfjob_${Date.now()}_${jobCounter}`;
 }
 
 /**
- * Memory-efficient Web PDF extraction using:
- * - PDF.js `PDFDataRangeTransport` reading `Blob.slice` chunks (64 KB) on demand
- *   inside the dedicated Web Worker — zero full-file `ArrayBuffer` allocation
- * - Page-by-page extraction + incremental `createStreamingReflow` so intermediate
- *   `RawPageInput` and `TextContent` objects are released immediately after each page
- * - Explicit budgets: max pages (`200`), max extracted text (`2M` chars), max slides (`1,200`)
- * - Periodic `pdfDoc.cleanup()` and per-page `page.cleanup(true)`
+ * Main-thread PDF Worker Manager.
+ * Runs the ENTIRE extraction pipeline off the UI thread inside the dedicated
+ * module worker `/pdfjs/process-worker.mjs`:
+ * - PDF.js loading + `PDFDataRangeTransport` (`Blob.slice`, zero full-file copy)
+ * - Streaming `page.streamTextContent()` with immediate budget cancellation (F01/F02)
+ * - Timeout & abort teardown + guaranteed `worker.terminate()` fallback (F03)
+ * - Viewport-transformed spatial layout reconstruction (F04/F05)
+ * - `@scroll/reel-core` reflow + slide validation
  */
-export async function extractPdfToSlides(
+export function extractPdfToSlides(
   options: ExtractPdfOptions,
 ): Promise<ExtractPdfResult> {
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      ok: false,
+      canceled: true,
+      reason: 'Conversion canceled.',
+    });
+  }
+  if (typeof window === 'undefined' || typeof Worker === 'undefined') {
+    return Promise.resolve({
+      ok: false,
+      reason: 'Web Worker PDF processing is unavailable in this environment.',
+    });
+  }
+
   const maxPages = Math.max(
     1,
     Math.min(WEB_PDF_BUDGET.maxPages, options.maxPages ?? WEB_PDF_BUDGET.maxPages),
   );
-  const maxChars = Math.max(
+  const maxExtractedChars = Math.max(
     1000,
     Math.min(
       WEB_PDF_BUDGET.maxExtractedChars,
@@ -47,212 +53,153 @@ export async function extractPdfToSlides(
     1,
     Math.min(WEB_PDF_BUDGET.maxSlides, options.maxSlides ?? WEB_PDF_BUDGET.maxSlides),
   );
-  const startedAt = Date.now();
-  const remainingOpTimeoutMs = () =>
-    Math.max(
-      1,
-      Math.min(PDF_SECURITY_LIMITS.renderTimeoutMs, TOTAL_TIMEOUT_MS - (Date.now() - startedAt)),
-    );
+  const totalProcessingTimeoutMs = WEB_PDF_BUDGET.totalProcessingTimeoutMs;
+  const renderTimeoutMs = PDF_SECURITY_LIMITS.renderTimeoutMs;
 
-  let loadingTask: PdfJsLoadingTaskLike | null = null;
-  let pdfDoc: PdfJsDocLike | null = null;
-  let abortRange: (() => void) | null = null;
-  let onAbort: (() => void) | null = null;
-  let taskDestroyed = false;
+  const jobId = nextJobId();
+  const workerUrl = `${window.location.origin}/pdfjs/process-worker.mjs`;
 
-  const destroyLoadingTask = () => {
-    if (taskDestroyed || !loadingTask || typeof loadingTask.destroy !== 'function') {
-      return Promise.resolve();
+  return new Promise<ExtractPdfResult>((resolve) => {
+    let worker: Worker | null = null;
+    let settled = false;
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onAbort);
+      }
+      if (worker) {
+        worker.onmessage = null;
+        worker.onerror = null;
+        worker.onmessageerror = null;
+        worker.terminate();
+        worker = null;
+      }
+    };
+
+    const finish = (result: ExtractPdfResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      try {
+        const cancelMsg: PdfWorkerRequest = { type: 'CANCEL', jobId };
+        worker?.postMessage(cancelMsg);
+      } catch {
+        // Ignore postMessage failure if worker is already dying.
+      }
+      void CANCEL_MSG_GRACE_NOTE;
+      finish({ ok: false, canceled: true, reason: 'Conversion canceled.' });
+    };
+
+    try {
+      worker = new Worker(workerUrl, { type: 'module' });
+    } catch (err: unknown) {
+      finish({
+        ok: false,
+        reason:
+          err instanceof Error
+            ? `Failed to start PDF processing worker: ${err.message}`
+            : 'Failed to start PDF processing worker.',
+      });
+      return;
     }
-    taskDestroyed = true;
-    return loadingTask.destroy().catch(() => undefined);
-  };
 
-  try {
-    if (options.signal?.aborted) {
-      return { ok: false, canceled: true, reason: 'Conversion canceled.' };
-    }
-    const pdfjs = await raceWithSignal(
-      loadPdfJs(),
-      options.signal,
-      LOADER_TIMEOUT_MS,
-      'Loading PDF.js worker',
-    );
-    if (options.signal?.aborted) {
-      return { ok: false, canceled: true, reason: 'Conversion canceled.' };
-    }
+    worker.onmessage = (event: MessageEvent<PdfWorkerMessage>) => {
+      const msg = event.data;
+      if (!msg || typeof msg !== 'object' || msg.jobId !== jobId) {
+        return;
+      }
+      switch (msg.type) {
+        case 'PROGRESS':
+          options.onProgress?.({
+            currentPage: msg.page,
+            totalPages: msg.total,
+            phase: msg.phase,
+          });
+          return;
+        case 'COMPLETE':
+          finish({
+            ok: true,
+            pageCount: msg.pageCount,
+            truncated: msg.truncated,
+            truncationReason: msg.truncationReason,
+            slides: msg.slides,
+          });
+          return;
+        case 'CANCELED':
+          finish({
+            ok: false,
+            canceled: true,
+            reason: msg.reason,
+          });
+          return;
+        case 'ERROR':
+          finish({
+            ok: false,
+            reason: msg.message,
+          });
+          return;
+      }
+    };
 
-    const range = createRangeDocumentOptions(pdfjs, options.file);
-    abortRange = range.abortRange;
-    loadingTask = pdfjs.getDocument(range.params);
+    worker.onerror = (event) => {
+      finish({
+        ok: false,
+        reason: event.message || 'PDF processing worker crashed.',
+      });
+    };
+
+    worker.onmessageerror = () => {
+      finish({
+        ok: false,
+        reason: 'PDF processing worker sent an unreadable message.',
+      });
+    };
 
     if (options.signal) {
-      onAbort = () => {
-        abortRange?.();
-        void destroyLoadingTask();
-      };
-      if (options.signal.aborted) {
-        onAbort();
-        return { ok: false, canceled: true, reason: 'Conversion canceled.' };
-      }
       options.signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    pdfDoc = await raceWithSignal(
-      loadingTask.promise,
-      options.signal,
-      remainingOpTimeoutMs(),
-      'Opening PDF',
-    );
-
-    const totalDocPages = Math.max(0, pdfDoc.numPages);
-    if (totalDocPages === 0) {
-      return { ok: false, reason: 'PDF has zero readable pages.' };
-    }
-
-    const pagesToExtract = Math.min(totalDocPages, maxPages);
-    let truncated = totalDocPages > maxPages;
-    let truncationReason = truncated
-      ? `Stopped at ${maxPages}-page browser memory cap.`
-      : undefined;
-
-    const reflow = createStreamingReflow({
-      documentId: options.documentId,
-      stripHeadersFooters: true,
-      repairHyphenation: true,
-    });
-
-    const slides: Slide[] = [];
-    let totalExtractedChars = 0;
-    const pushSlides = (batch: ReturnType<typeof reflow.pushPage>) => {
-      for (const rawSlide of batch) {
-        if (slides.length >= maxSlides) {
-          truncated = true;
-          truncationReason = `Stopped at ${maxSlides}-slide browser limit.`;
-          return false;
-        }
-        slides.push(SlideSchema.parse(rawSlide));
-      }
-      return true;
-    };
-
-    for (let pageNum = 1; pageNum <= pagesToExtract; pageNum += 1) {
-      if (options.signal?.aborted) {
-        return { ok: false, canceled: true, reason: 'Conversion canceled.' };
-      }
-      if (Date.now() - startedAt > TOTAL_TIMEOUT_MS) {
-        pushSlides(reflow.flush());
-        if (slides.length > 0) {
-          truncated = true;
-          truncationReason = `Stopped at ${Math.round(TOTAL_TIMEOUT_MS / 1000)}s timeout (${slides.length} slides saved).`;
-          break;
-        }
-        return {
-          ok: false,
-          reason: `PDF extraction exceeded the ${Math.round(TOTAL_TIMEOUT_MS / 1000)}s safety timeout.`,
-        };
-      }
-
-      options.onProgress?.({
-        currentPage: pageNum,
-        totalPages: pagesToExtract,
-        phase: 'converting',
+    // Hard wall-clock kill: terminates the worker outright if an operation hangs.
+    timeoutTimer = setTimeout(() => {
+      finish({
+        ok: false,
+        reason: `PDF processing exceeded the ${Math.round(totalProcessingTimeoutMs / 1000)}s safety timeout.`,
       });
+    }, totalProcessingTimeoutMs + 1000);
 
-      const page = await raceWithSignal(
-        pdfDoc.getPage(pageNum),
-        options.signal,
-        remainingOpTimeoutMs(),
-        `Reading page ${pageNum}`,
-      );
-      try {
-        const viewport = page.getViewport({ scale: 1 });
-        const textContent = await raceWithSignal(
-          page.getTextContent(),
-          options.signal,
-          remainingOpTimeoutMs(),
-          `Extracting text on page ${pageNum}`,
-        );
-        const rawPage = convertPdfJsTextContentToPage({
-          pageIndex: pageNum - 1,
-          pageWidth: viewport.width,
-          pageHeight: viewport.height,
-          textContent,
-          maxTextItems: WEB_PDF_BUDGET.maxTextItemsPerPage,
-          maxPageChars: Math.min(250_000, maxChars),
-        });
-
-        let pageChars = 0;
-        for (const block of rawPage.blocks) {
-          pageChars += block.text.length;
-        }
-
-        if (totalExtractedChars + pageChars > maxChars && (slides.length > 0 || reflow.slideCount > 0)) {
-          pushSlides(reflow.flush());
-          truncated = true;
-          truncationReason = `Stopped at ${Math.round(maxChars / 1_000_000)}M-character browser text budget.`;
-          break;
-        }
-        totalExtractedChars += pageChars;
-
-        const pageSlides = reflow.pushPage(rawPage);
-        pushSlides(pageSlides);
-      } finally {
-        // Release intermediate page resources immediately.
-        page.cleanup?.(true);
-      }
-
-      if (slides.length >= maxSlides) {
-        break;
-      }
-
-      if (pageNum % DOC_CLEANUP_INTERVAL === 0 && typeof pdfDoc.cleanup === 'function') {
-        await pdfDoc.cleanup().catch(() => undefined);
-      }
-
-      // Yield between pages so progress bar and Cancel remain responsive.
-      await yieldToBrowser();
-    }
-
-    if (slides.length < maxSlides) {
-      pushSlides(reflow.flush());
-    }
-
-    if (slides.length === 0) {
-      return {
-        ok: false,
-        reason: 'No selectable text found. Scanned/image-only PDFs need OCR (not supported yet).',
-      };
-    }
-
-    return {
-      ok: true,
-      pageCount: totalDocPages,
-      truncated,
-      truncationReason,
-      slides,
+    const startMsg: PdfWorkerRequest = {
+      type: 'START',
+      jobId,
+      documentId: options.documentId,
+      file: options.file,
+      maxPages,
+      maxTextItemsPerPage: WEB_PDF_BUDGET.maxTextItemsPerPage,
+      maxExtractedChars,
+      maxSlides,
+      renderTimeoutMs,
+      totalProcessingTimeoutMs,
     };
-  } catch (err: unknown) {
-    if (err instanceof AbortError || options.signal?.aborted) {
-      return { ok: false, canceled: true, reason: 'Conversion canceled.' };
-    }
-    const message =
-      err instanceof Error ? err.message : 'Unable to parse PDF inside web worker.';
-    if (/password/i.test(message)) {
-      return {
+
+    try {
+      worker.postMessage(startMsg);
+    } catch (err: unknown) {
+      finish({
         ok: false,
-        reason: 'Password-protected PDFs are not supported yet.',
-      };
+        reason:
+          err instanceof Error
+            ? `Failed to dispatch PDF to worker: ${err.message}`
+            : 'Failed to dispatch PDF to worker.',
+      });
     }
-    return { ok: false, reason: message };
-  } finally {
-    if (options.signal && onAbort) {
-      options.signal.removeEventListener('abort', onAbort);
-    }
-    abortRange?.();
-    if (pdfDoc && typeof pdfDoc.cleanup === 'function') {
-      await pdfDoc.cleanup().catch(() => undefined);
-    }
-    await destroyLoadingTask();
-  }
+  });
 }

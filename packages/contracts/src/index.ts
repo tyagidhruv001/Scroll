@@ -49,6 +49,9 @@ export const Sha256HexSchema = z
 export const DocumentIdSchema = z.string().min(1).max(128);
 export const SlideIdSchema = z.string().min(1).max(160);
 
+export const SLIDE_EXTRACTION_VERSION = 1;
+export const SLIDE_LAYOUT_VERSION = 1;
+
 export const SlideKindSchema = z.enum(['text', 'image', 'mixed']);
 export const SlideVariantSchema = z.enum([
   'standard',
@@ -63,6 +66,91 @@ export const SlideAnchorSchema = z.object({
   blockOffset: z.number().int().nonnegative().default(0),
 });
 
+const BlockSourceMetaShape = {
+  id: z.string().min(1).max(160).optional(),
+  sourcePage: z.number().int().nonnegative().optional(),
+  sourceBlockIndex: z.number().int().nonnegative().optional(),
+  blockIndex: z.number().int().nonnegative().default(0),
+};
+
+export const TableRowSchema = z
+  .object({
+    cells: z.array(z.string().max(1000)).max(64),
+  })
+  .strict();
+
+/**
+ * Typed structured block model persisted alongside `Slide.body` so PDF structure
+ * (headings, paragraphs, ordered/unordered lists, quotes, tables with confidence
+ * metadata, TOC entries, local images, equations) survives validation and storage.
+ */
+export const ContentBlockSchema = z.discriminatedUnion('type', [
+  z
+    .object({
+      ...BlockSourceMetaShape,
+      type: z.literal('heading'),
+      text: z.string().max(600),
+      level: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+      isChapter: z.boolean().default(false),
+      fontSize: z.number().nonnegative().max(240).default(16),
+    })
+    .strict(),
+  z
+    .object({
+      ...BlockSourceMetaShape,
+      type: z.literal('paragraph'),
+      text: z.string().max(4000),
+    })
+    .strict(),
+  z
+    .object({
+      ...BlockSourceMetaShape,
+      type: z.literal('list'),
+      ordered: z.boolean(),
+      items: z.array(z.string().max(1000)).max(200),
+    })
+    .strict(),
+  z
+    .object({
+      ...BlockSourceMetaShape,
+      type: z.literal('quote'),
+      text: z.string().max(4000),
+    })
+    .strict(),
+  z
+    .object({
+      ...BlockSourceMetaShape,
+      type: z.literal('table'),
+      rows: z.array(z.string().max(1000)).max(200),
+      tableRows: z.array(TableRowSchema).max(200).optional(),
+      tableConfidence: z.enum(['high', 'low']).optional(),
+      uncertain: z.boolean().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      ...BlockSourceMetaShape,
+      type: z.literal('toc'),
+      entries: z.array(z.string().max(500)).max(200),
+    })
+    .strict(),
+  z
+    .object({
+      ...BlockSourceMetaShape,
+      type: z.literal('image'),
+      uri: LocalUriSchema,
+      caption: z.string().max(500).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      ...BlockSourceMetaShape,
+      type: z.literal('equation'),
+      text: z.string().max(1000),
+    })
+    .strict(),
+]);
+
 export const SlideSchema = z.object({
   id: SlideIdSchema,
   kind: SlideKindSchema,
@@ -72,8 +160,13 @@ export const SlideSchema = z.object({
   heading: z.string().max(240).optional(),
   /** @deprecated Legacy optional field retained only for existing stored rows. */
   summary: z.string().max(1000).optional(),
-  /** Full lossless restructured PDF content. */
+  /** Full lossless restructured PDF content (also kept as legacy fallback). */
   body: z.string().max(4000).optional(),
+  /** Preserved typed content blocks so rendering/pagination avoid string re-parsing. */
+  blocks: z.array(ContentBlockSchema).max(200).optional(),
+  /** Parser schema versions so stale extracted docs can be identified cleanly. */
+  extractionVersion: z.number().int().positive().optional(),
+  layoutVersion: z.number().int().positive().optional(),
   /** @deprecated Legacy optional field retained only for existing stored rows. */
   takeaway: z.string().max(400).optional(),
   /** Local file URI only (rejects data:, remote URLs, and unknown schemes). */
@@ -273,6 +366,8 @@ export const HealthResponseSchema = z.object({
 export type SlideKind = z.infer<typeof SlideKindSchema>;
 export type SlideVariant = z.infer<typeof SlideVariantSchema>;
 export type SlideAnchor = z.infer<typeof SlideAnchorSchema>;
+export type TableRow = z.infer<typeof TableRowSchema>;
+export type ContentBlock = z.infer<typeof ContentBlockSchema>;
 export type Slide = z.infer<typeof SlideSchema>;
 export type DocumentStatus = z.infer<typeof DocumentStatusSchema>;
 export type DocumentMeta = z.infer<typeof DocumentMetaSchema>;

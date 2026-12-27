@@ -2,8 +2,9 @@ import { buildContentBlocks, formatContentBlock, splitOversizedBlock } from './b
 import {
   FOOTER_BAND_RATIO,
   HEADER_BAND_RATIO,
-  detectRepeatedHeadersFooters,
+  scoreRepeatedHeadersFooters,
   sortBlocksByReadingOrder,
+  type BoilerplateStats,
 } from './layout';
 import {
   cleanText,
@@ -21,6 +22,7 @@ import type {
   ReelSlideOutput,
   ReelSlideVariant,
   ReflowOptions,
+  RemovedBoilerplateBlock,
 } from './types';
 
 /**
@@ -93,7 +95,8 @@ interface ReflowEngineState {
   slideIndex: number;
   activeChapterLabel: string | undefined;
   chapterCounter: number;
-  seenBandKeys: Map<string, number>;
+  seenBandEntries: Map<string, { count: number; minYRatio: number; maxYRatio: number }>;
+  removedBlocks: RemovedBoilerplateBlock[];
   pendingHeading: HeadingBlock | undefined;
   pendingChapterLabel: string | undefined;
   pendingChapterNum: number | undefined;
@@ -109,7 +112,8 @@ function createInitialState(): ReflowEngineState {
     slideIndex: 0,
     activeChapterLabel: undefined,
     chapterCounter: 0,
-    seenBandKeys: new Map<string, number>(),
+    seenBandEntries: new Map(),
+    removedBlocks: [],
     pendingHeading: undefined,
     pendingChapterLabel: undefined,
     pendingChapterNum: undefined,
@@ -152,6 +156,10 @@ function flushPending(
       chapterLabel: state.pendingChapterLabel ?? `Page ${state.pendingAnchorPageIndex + 1}`,
       heading: slideHeading,
       body,
+      blocks: [
+        ...(state.pendingHeading ? [state.pendingHeading] : []),
+        ...state.pendingBlocks,
+      ],
       imageUri,
       anchor: {
         documentId: config.documentId,
@@ -237,14 +245,14 @@ function pushBlockPiece(
 function processPageBlocks(
   page: RawPageInput,
   medianFont: number,
-  boilerplateKeys: ReadonlySet<string> | null,
+  boilerplateMap: ReadonlyMap<string, BoilerplateStats> | null,
   config: ReflowConfig,
   state: ReflowEngineState,
 ): ReelSlideOutput[] {
   const out: ReelSlideOutput[] = [];
   const ordered = sortBlocksByReadingOrder(page.blocks, page.width);
 
-  const filtered = ordered.filter((block) => {
+  const filtered = ordered.filter((block, blockIdx) => {
     const cleaned = cleanText(block.text);
     if (!cleaned) {
       return false;
@@ -260,23 +268,79 @@ function processPageBlocks(
       return true;
     }
     if (STANDALONE_PAGE_MARKER.test(cleaned)) {
+      state.removedBlocks.push({
+        pageIndex: page.pageIndex,
+        blockIndex: blockIdx,
+        text: cleaned,
+        reason: 'standalone page marker in margin band',
+        score: 8,
+        y: block.y,
+        height: block.height,
+        fontSize: block.fontSize,
+      });
       return false;
     }
     const key = normalizeHeaderFooterKey(cleaned);
-    if (boilerplateKeys) {
-      return !boilerplateKeys.has(key);
-    }
-    if (key.length < 2) {
+    if (boilerplateMap) {
+      const hit = boilerplateMap.get(key);
+      if (hit) {
+        state.removedBlocks.push({
+          pageIndex: page.pageIndex,
+          blockIndex: blockIdx,
+          text: cleaned,
+          reason: hit.reason,
+          score: hit.score,
+          y: block.y,
+          height: block.height,
+          fontSize: block.fontSize,
+        });
+        return false;
+      }
       return true;
     }
-    const count = (state.seenBandKeys.get(key) ?? 0) + 1;
-    if (state.seenBandKeys.size < 256 || state.seenBandKeys.has(key)) {
-      state.seenBandKeys.set(key, count);
+    // Conservative streaming heuristic: protect larger/bold section headings from accidental removal.
+    if (
+      key.length < 2 ||
+      block.fontSize >= medianFont * 1.1 ||
+      (block.isBold && block.fontSize >= medianFont * 0.95)
+    ) {
+      return true;
     }
-    return count < 2;
+    const yRatio = page.height > 0 ? block.y / page.height : 0;
+    const prevEntry = state.seenBandEntries.get(key);
+    const nextEntry = prevEntry
+      ? {
+          count: prevEntry.count + 1,
+          minYRatio: Math.min(prevEntry.minYRatio, yRatio),
+          maxYRatio: Math.max(prevEntry.maxYRatio, yRatio),
+        }
+      : { count: 1, minYRatio: yRatio, maxYRatio: yRatio };
+    if (state.seenBandEntries.size < 256 || prevEntry) {
+      state.seenBandEntries.set(key, nextEntry);
+    }
+    const edgeConsistent = nextEntry.maxYRatio - nextEntry.minYRatio <= 0.025;
+    if (nextEntry.count >= 2 && edgeConsistent) {
+      state.removedBlocks.push({
+        pageIndex: page.pageIndex,
+        blockIndex: blockIdx,
+        text: cleaned,
+        reason: `streaming repeat (${nextEntry.count} pages, consistent Y)`,
+        score: 5,
+        y: block.y,
+        height: block.height,
+        fontSize: block.fontSize,
+      });
+      return false;
+    }
+    return true;
   });
 
-  const contentBlocks = buildContentBlocks(filtered, medianFont, config.fixHyphens);
+  const contentBlocks = buildContentBlocks(
+    filtered,
+    medianFont,
+    config.fixHyphens,
+    page.pageIndex,
+  );
   const safeImages = (page.imageUris ?? []).filter(isSafeImageUri);
 
   // If this page carries embedded images, flush earlier-page text so figures keep exact page anchors.
@@ -443,7 +507,14 @@ function resolveConfig(options: ReflowOptions): ReflowConfig {
 export interface StreamingReflowProcessor {
   pushPage(page: RawPageInput): ReelSlideOutput[];
   flush(): ReelSlideOutput[];
+  getRemovedBlocks(): RemovedBoilerplateBlock[];
   readonly slideCount: number;
+}
+
+export interface ReflowAuditResult {
+  slides: ReelSlideOutput[];
+  /** Reversible list of stripped header/footer blocks with scoring rationale. */
+  removedBlocks: RemovedBoilerplateBlock[];
 }
 
 /**
@@ -476,10 +547,37 @@ export function createStreamingReflow(options: ReflowOptions): StreamingReflowPr
       flushPending(state, config, tail);
       return tail;
     },
+    getRemovedBlocks(): RemovedBoilerplateBlock[] {
+      return [...state.removedBlocks];
+    },
     get slideCount() {
       return state.slideIndex;
     },
   };
+}
+
+/**
+ * Reflows extracted PDF pages and returns both structured slides and the reversible
+ * list of stripped header/footer boilerplate blocks (F07/F08).
+ */
+export function reflowPagesWithAudit(
+  pages: readonly RawPageInput[],
+  options: ReflowOptions,
+): ReflowAuditResult {
+  const config = resolveConfig(options);
+  const allFontSizes = pages.flatMap((p) => p.blocks.map((b) => b.fontSize));
+  const medianFont = computeMedianFontSize(allFontSizes);
+  const boilerplateMap = config.stripBoilerplate
+    ? scoreRepeatedHeadersFooters(pages)
+    : new Map<string, BoilerplateStats>();
+
+  const state = createInitialState();
+  const slides: ReelSlideOutput[] = [];
+  for (const page of pages) {
+    slides.push(...processPageBlocks(page, medianFont, boilerplateMap, config, state));
+  }
+  flushPending(state, config, slides);
+  return { slides, removedBlocks: state.removedBlocks };
 }
 
 /**
@@ -490,18 +588,5 @@ export function reflowPagesToSlides(
   pages: readonly RawPageInput[],
   options: ReflowOptions,
 ): ReelSlideOutput[] {
-  const config = resolveConfig(options);
-  const allFontSizes = pages.flatMap((p) => p.blocks.map((b) => b.fontSize));
-  const medianFont = computeMedianFontSize(allFontSizes);
-  const boilerplateKeys = config.stripBoilerplate
-    ? detectRepeatedHeadersFooters(pages)
-    : new Set<string>();
-
-  const state = createInitialState();
-  const slides: ReelSlideOutput[] = [];
-  for (const page of pages) {
-    slides.push(...processPageBlocks(page, medianFont, boilerplateKeys, config, state));
-  }
-  flushPending(state, config, slides);
-  return slides;
+  return reflowPagesWithAudit(pages, options).slides;
 }

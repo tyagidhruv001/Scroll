@@ -6,6 +6,7 @@ import { getPdfBlob, savePdfBlob } from '../pdf/pdfBlobStore';
 import { hashBlobStreaming } from '../pdf/sha256Stream';
 import { WEB_PDF_BUDGET } from '../pdf/webMemoryBudget';
 import { scrollRepository } from '../storage/repository';
+import { deriveImportJobId, type ImportJob } from '../storage/types';
 import {
   buildImportedDocumentRecord,
   validateUntrustedPdfHeader,
@@ -95,48 +96,124 @@ export async function importPdfFile(
     return { status: 'imported', document: existing };
   }
 
+  const nowIso = new Date().toISOString();
+  const generation = Date.now();
+  const job: ImportJob = {
+    id: deriveImportJobId(doc.id, generation),
+    documentId: doc.id,
+    status: 'parsing',
+    processedPages: 0,
+    totalPages: 0,
+    generation,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
   const parsingDoc: DocumentMeta = {
     ...doc,
     status: 'parsing',
     slideCount: 0,
     errorMessage: undefined,
-    updatedAt: new Date().toISOString(),
+    updatedAt: nowIso,
   };
   await scrollRepository.upsertDocument(parsingDoc);
+  await scrollRepository.upsertImportJob(job);
 
+  let lastJobPersistPage = 0;
   const extracted = await extractPdfToSlides({
     documentId: doc.id,
     file,
-    onProgress,
+    onProgress: (prog) => {
+      onProgress?.(prog);
+      if (
+        prog.phase === 'converting' &&
+        (prog.currentPage - lastJobPersistPage >= 5 || prog.currentPage === prog.totalPages)
+      ) {
+        lastJobPersistPage = prog.currentPage;
+        job.processedPages = prog.currentPage;
+        job.totalPages = prog.totalPages;
+        job.updatedAt = new Date().toISOString();
+        void scrollRepository.upsertImportJob({ ...job }).catch(() => undefined);
+      }
+    },
     signal,
   });
 
   if (!extracted.ok) {
     if (extracted.canceled) {
+      await scrollRepository.upsertImportJob({
+        ...job,
+        status: 'canceled',
+        errorMessage: extracted.reason,
+        updatedAt: new Date().toISOString(),
+      });
       if (!existing) {
-        await scrollRepository.softDeleteDocument(doc.id);
+        await scrollRepository.permanentlyDeleteDocument(doc.id);
       }
       return { status: 'canceled' };
     }
+    const errIso = new Date().toISOString();
+    await scrollRepository.upsertImportJob({
+      ...job,
+      status: 'failed',
+      errorMessage: extracted.reason.slice(0, 500),
+      updatedAt: errIso,
+    });
     await scrollRepository.upsertDocument({
       ...parsingDoc,
       status: 'error',
       errorMessage: extracted.reason.slice(0, 500),
-      updatedAt: new Date().toISOString(),
+      updatedAt: errIso,
     });
     return { status: 'error', message: extracted.reason };
   }
 
-  await scrollRepository.replaceSlides(doc.id, extracted.slides);
+  // Persisting phase (chunked generation write -> atomic publish -> mark completed).
+  await scrollRepository.upsertImportJob({
+    ...job,
+    status: 'persisting',
+    processedPages: extracted.pageCount,
+    totalPages: extracted.pageCount,
+    updatedAt: new Date().toISOString(),
+  });
+
+  try {
+    await scrollRepository.replaceSlides(doc.id, extracted.slides, { generation });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Failed to save converted slides.';
+    const errIso = new Date().toISOString();
+    await scrollRepository.upsertImportJob({
+      ...job,
+      status: 'failed',
+      errorMessage: msg.slice(0, 500),
+      updatedAt: errIso,
+    });
+    await scrollRepository.upsertDocument({
+      ...parsingDoc,
+      status: 'error',
+      errorMessage: msg.slice(0, 500),
+      updatedAt: errIso,
+    });
+    return { status: 'error', message: msg };
+  }
+
+  const readyIso = new Date().toISOString();
   const readyDoc: DocumentMeta = {
     ...parsingDoc,
     status: 'ready',
     pageCount: extracted.pageCount,
     slideCount: extracted.slides.length,
     errorMessage: undefined,
-    updatedAt: new Date().toISOString(),
+    updatedAt: readyIso,
   };
   await scrollRepository.upsertDocument(readyDoc);
+  await scrollRepository.upsertImportJob({
+    ...job,
+    status: 'completed',
+    processedPages: extracted.pageCount,
+    totalPages: extracted.pageCount,
+    updatedAt: readyIso,
+  });
   // Best-effort local-only Blob cache (no heap copy, skipped automatically > 25 MB).
   const cached = await savePdfBlob(doc.id, file);
   const note =

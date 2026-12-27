@@ -9,6 +9,29 @@ import type {
   SlideNote,
 } from '@scroll/contracts';
 
+export const SLIDE_WRITE_CHUNK_SIZE = 100;
+
+export type ImportJobStatus =
+  | 'queued'
+  | 'hashing'
+  | 'parsing'
+  | 'persisting'
+  | 'completed'
+  | 'failed'
+  | 'canceled';
+
+export interface ImportJob {
+  id: string;
+  documentId: string;
+  status: ImportJobStatus;
+  processedPages: number;
+  totalPages: number;
+  generation?: number;
+  errorMessage?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface FeedSlideItem {
   slide: Slide;
   docTitle: string;
@@ -23,9 +46,18 @@ export interface ScrollRepository {
   getDocument(id: string): Promise<DocumentMeta | null>;
   upsertDocument(doc: DocumentMeta): Promise<void>;
   softDeleteDocument(id: string, nowIso?: string): Promise<void>;
+  restoreDocument(id: string, nowIso?: string): Promise<void>;
+  permanentlyDeleteDocument(id: string): Promise<void>;
   getSlides(documentId: string): Promise<Slide[]>;
   listAllFeedSlides(): Promise<FeedSlideItem[]>;
-  replaceSlides(documentId: string, slides: readonly Slide[]): Promise<void>;
+  replaceSlides(
+    documentId: string,
+    slides: readonly Slide[],
+    options?: { chunkSize?: number; generation?: number },
+  ): Promise<number>;
+  upsertImportJob(job: ImportJob): Promise<void>;
+  listImportJobs(documentId?: string): Promise<ImportJob[]>;
+  recoverInterruptedImports(nowIso?: string): Promise<ImportJob[]>;
   saveReadingProgress(
     documentId: string,
     lastSlideIndex: number,
@@ -61,6 +93,31 @@ export interface ScrollRepository {
   getPrefs(): Promise<ReaderPrefs>;
   savePrefs(prefs: ReaderPrefs): Promise<void>;
   enqueueOutboxOp(op: OutboxOp): Promise<void>;
+}
+
+export function chunkItems<T>(
+  items: readonly T[],
+  chunkSize = SLIDE_WRITE_CHUNK_SIZE,
+): T[][] {
+  const safeSize = Math.max(1, Math.trunc(chunkSize));
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += safeSize) {
+    out.push(items.slice(i, i + safeSize));
+  }
+  return out;
+}
+
+export function isActiveImportStatus(status: ImportJobStatus): boolean {
+  return (
+    status === 'queued' ||
+    status === 'hashing' ||
+    status === 'parsing' ||
+    status === 'persisting'
+  );
+}
+
+export function deriveImportJobId(documentId: string, nowMs = Date.now()): string {
+  return `job_${documentId}_${nowMs}`;
 }
 
 export function deriveDocumentId(sha256: string): string {

@@ -1,5 +1,6 @@
 import * as SQLite from 'expo-sqlite';
 import {
+  ContentBlockSchema,
   DEFAULT_READER_PREFS,
   DocumentMetaSchema,
   OutboxOpSchema,
@@ -8,6 +9,7 @@ import {
   SlideNoteSchema,
   SlideSchema,
   type Bookmark,
+  type ContentBlock,
   type DocumentMeta,
   type Highlight,
   type OutboxOp,
@@ -22,15 +24,20 @@ import {
   recordSlideReadStats,
 } from '../stats/statsLogic';
 import {
+  SLIDE_WRITE_CHUNK_SIZE,
+  chunkItems,
   deriveBookmarkId,
   deriveHighlightId,
   deriveNoteId,
+  isActiveImportStatus,
   type FeedSlideItem,
+  type ImportJob,
+  type ImportJobStatus,
   type ScrollRepository,
 } from './types';
 
 const DB_NAME = 'scroll.db';
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 5;
 
 interface DocumentRow {
   id: string;
@@ -61,6 +68,9 @@ interface SlideRow {
   heading: string | null;
   summary: string | null;
   body: string | null;
+  blocks_json: string | null;
+  extraction_version: number | null;
+  layout_version: number | null;
   takeaway: string | null;
   image_uri: string | null;
   source_page_index: number;
@@ -95,6 +105,32 @@ interface NoteRow {
   deleted_at: string | null;
 }
 
+interface ImportJobRow {
+  id: string;
+  document_id: string;
+  status: string;
+  processed_pages: number;
+  total_pages: number;
+  generation: number | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function rowToImportJob(row: ImportJobRow): ImportJob {
+  return {
+    id: row.id,
+    documentId: row.document_id,
+    status: row.status as ImportJobStatus,
+    processedPages: row.processed_pages,
+    totalPages: row.total_pages,
+    generation: row.generation ?? undefined,
+    errorMessage: row.error_message ?? undefined,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function rowToDoc(row: DocumentRow): DocumentMeta {
   return DocumentMetaSchema.parse({
     id: row.id,
@@ -115,6 +151,25 @@ function rowToDoc(row: DocumentRow): DocumentMeta {
   });
 }
 
+function parseStoredBlocks(json: string | null): ContentBlock[] | undefined {
+  if (!json) {
+    return undefined;
+  }
+  try {
+    const raw: unknown = JSON.parse(json);
+    if (!Array.isArray(raw)) {
+      return undefined;
+    }
+    const parsed = raw
+      .map((item) => ContentBlockSchema.safeParse(item))
+      .filter((r) => r.success)
+      .map((r) => r.data);
+    return parsed.length > 0 ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function rowToSlide(row: SlideRow): Slide {
   return SlideSchema.parse({
     id: row.id,
@@ -125,6 +180,9 @@ function rowToSlide(row: SlideRow): Slide {
     heading: row.heading ?? undefined,
     summary: row.summary ?? undefined,
     body: row.body ?? undefined,
+    blocks: parseStoredBlocks(row.blocks_json),
+    extractionVersion: row.extraction_version ?? undefined,
+    layoutVersion: row.layout_version ?? undefined,
     takeaway: row.takeaway ?? undefined,
     imageUri: row.image_uri ?? undefined,
     anchor: {
@@ -163,10 +221,27 @@ function rowToNote(row: NoteRow): SlideNote {
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 let initPromise: Promise<void> | null = null;
+let lastGeneration = 0;
+
+function nextGeneration(explicit?: number): number {
+  if (explicit !== undefined) {
+    lastGeneration = Math.max(lastGeneration, explicit);
+    return explicit;
+  }
+  const gen = Math.max(Date.now(), lastGeneration + 1);
+  lastGeneration = gen;
+  return gen;
+}
 
 async function getDb(): Promise<SQLite.SQLiteDatabase> {
   if (!dbPromise) {
-    dbPromise = SQLite.openDatabaseAsync(DB_NAME);
+    const pending = SQLite.openDatabaseAsync(DB_NAME).catch((err: unknown) => {
+      if (dbPromise === pending) {
+        dbPromise = null;
+      }
+      throw err;
+    });
+    dbPromise = pending;
   }
   return dbPromise;
 }
@@ -213,6 +288,9 @@ async function ensureSchema(): Promise<void> {
       heading TEXT,
       summary TEXT,
       body TEXT,
+      blocks_json TEXT,
+      extraction_version INTEGER,
+      layout_version INTEGER,
       takeaway TEXT,
       image_uri TEXT,
       source_page_index INTEGER NOT NULL,
@@ -270,6 +348,42 @@ async function ensureSchema(): Promise<void> {
       value_json TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS slides_staged (
+      document_id TEXT NOT NULL,
+      generation INTEGER NOT NULL,
+      slide_index INTEGER NOT NULL,
+      id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      variant TEXT,
+      label TEXT,
+      chapter_label TEXT,
+      heading TEXT,
+      summary TEXT,
+      body TEXT,
+      blocks_json TEXT,
+      extraction_version INTEGER,
+      layout_version INTEGER,
+      takeaway TEXT,
+      image_uri TEXT,
+      source_page_index INTEGER NOT NULL,
+      block_offset INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (document_id, generation, slide_index)
+    );
+
+    CREATE TABLE IF NOT EXISTS import_jobs (
+      id TEXT PRIMARY KEY,
+      document_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      processed_pages INTEGER NOT NULL DEFAULT 0,
+      total_pages INTEGER NOT NULL DEFAULT 0,
+      generation INTEGER,
+      error_message TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_import_jobs_doc
+      ON import_jobs (document_id, updated_at DESC);
+
     CREATE TABLE IF NOT EXISTS outbox_ops (
       op_id TEXT PRIMARY KEY,
       entity_type TEXT NOT NULL,
@@ -300,6 +414,27 @@ async function ensureSchema(): Promise<void> {
   if (!colNames.has('takeaway')) {
     await db.execAsync('ALTER TABLE slides ADD COLUMN takeaway TEXT');
   }
+  if (!colNames.has('blocks_json')) {
+    await db.execAsync('ALTER TABLE slides ADD COLUMN blocks_json TEXT');
+  }
+  if (!colNames.has('extraction_version')) {
+    await db.execAsync('ALTER TABLE slides ADD COLUMN extraction_version INTEGER');
+  }
+  if (!colNames.has('layout_version')) {
+    await db.execAsync('ALTER TABLE slides ADD COLUMN layout_version INTEGER');
+  }
+
+  const stagedCols = await db.getAllAsync<{ name: string }>('PRAGMA table_info(slides_staged)');
+  const stagedNames = new Set(stagedCols.map((c) => c.name));
+  if (!stagedNames.has('blocks_json')) {
+    await db.execAsync('ALTER TABLE slides_staged ADD COLUMN blocks_json TEXT');
+  }
+  if (!stagedNames.has('extraction_version')) {
+    await db.execAsync('ALTER TABLE slides_staged ADD COLUMN extraction_version INTEGER');
+  }
+  if (!stagedNames.has('layout_version')) {
+    await db.execAsync('ALTER TABLE slides_staged ADD COLUMN layout_version INTEGER');
+  }
 
   await db.runAsync(
     'INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)',
@@ -311,7 +446,13 @@ async function ensureSchema(): Promise<void> {
 export const scrollRepository: ScrollRepository = {
   async init() {
     if (!initPromise) {
-      initPromise = ensureSchema();
+      const pending = ensureSchema().catch((err: unknown) => {
+        if (initPromise === pending) {
+          initPromise = null;
+        }
+        throw err;
+      });
+      initPromise = pending;
     }
     return initPromise;
   },
@@ -387,6 +528,30 @@ export const scrollRepository: ScrollRepository = {
     );
   },
 
+  async restoreDocument(id, nowIso = new Date().toISOString()) {
+    await this.init();
+    const db = await getDb();
+    await db.runAsync(
+      `UPDATE documents SET deleted_at = NULL, updated_at = ? WHERE id = ?`,
+      nowIso,
+      id,
+    );
+  },
+
+  async permanentlyDeleteDocument(id) {
+    await this.init();
+    const db = await getDb();
+    await db.withExclusiveTransactionAsync(async (txn) => {
+      await txn.runAsync(`DELETE FROM slides WHERE document_id = ?`, id);
+      await txn.runAsync(`DELETE FROM slides_staged WHERE document_id = ?`, id);
+      await txn.runAsync(`DELETE FROM bookmarks WHERE document_id = ?`, id);
+      await txn.runAsync(`DELETE FROM highlights WHERE document_id = ?`, id);
+      await txn.runAsync(`DELETE FROM notes WHERE document_id = ?`, id);
+      await txn.runAsync(`DELETE FROM import_jobs WHERE document_id = ?`, id);
+      await txn.runAsync(`DELETE FROM documents WHERE id = ?`, id);
+    });
+  },
+
   async getSlides(documentId) {
     await this.init();
     const db = await getDb();
@@ -416,43 +581,198 @@ export const scrollRepository: ScrollRepository = {
     })) satisfies FeedSlideItem[];
   },
 
-  async replaceSlides(documentId, slides) {
+  async replaceSlides(documentId, slides, options) {
     const validated = slides.map((s) => SlideSchema.parse(s));
     await this.init();
     const db = await getDb();
-    await db.withExclusiveTransactionAsync(async (txn) => {
-      await txn.runAsync(`DELETE FROM slides WHERE document_id = ?`, documentId);
-      for (let i = 0; i < validated.length; i += 1) {
-        const slide = validated[i]!;
+    const chunkSize = options?.chunkSize ?? SLIDE_WRITE_CHUNK_SIZE;
+    const generation = nextGeneration(options?.generation);
+    const chunks = chunkItems(validated, chunkSize);
+
+    try {
+      // Stage in bounded chunks so large decks never hold one giant write transaction (F13).
+      let offset = 0;
+      for (const batch of chunks) {
+        const startOffset = offset;
+        await db.withExclusiveTransactionAsync(async (txn) => {
+          for (let i = 0; i < batch.length; i += 1) {
+            const slide = batch[i]!;
+            await txn.runAsync(
+              `INSERT INTO slides_staged (
+                document_id, generation, slide_index, id, kind, variant, label,
+                chapter_label, heading, summary, body, blocks_json,
+                extraction_version, layout_version, takeaway, image_uri,
+                source_page_index, block_offset
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              documentId,
+              generation,
+              startOffset + i,
+              slide.id,
+              slide.kind,
+              slide.variant ?? null,
+              slide.label ?? null,
+              slide.chapterLabel ?? null,
+              slide.heading ?? null,
+              slide.summary ?? null,
+              slide.body ?? null,
+              slide.blocks && slide.blocks.length > 0 ? JSON.stringify(slide.blocks) : null,
+              slide.extractionVersion ?? null,
+              slide.layoutVersion ?? null,
+              slide.takeaway ?? null,
+              slide.imageUri ?? null,
+              slide.anchor.sourcePageIndex,
+              slide.anchor.blockOffset,
+            );
+          }
+        });
+        offset += batch.length;
+      }
+
+      // Atomically swap live slides from the completed staging generation.
+      await db.withExclusiveTransactionAsync(async (txn) => {
+        await txn.runAsync(`DELETE FROM slides WHERE document_id = ?`, documentId);
         await txn.runAsync(
           `INSERT INTO slides (
             id, document_id, slide_index, kind, variant, label, chapter_label,
-            heading, summary, body, takeaway, image_uri,
-            source_page_index, block_offset
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          slide.id,
+            heading, summary, body, blocks_json, extraction_version, layout_version,
+            takeaway, image_uri, source_page_index, block_offset
+          )
+          SELECT id, document_id, slide_index, kind, variant, label, chapter_label,
+            heading, summary, body, blocks_json, extraction_version, layout_version,
+            takeaway, image_uri, source_page_index, block_offset
+          FROM slides_staged
+          WHERE document_id = ? AND generation = ?
+          ORDER BY slide_index ASC`,
           documentId,
-          i,
-          slide.kind,
-          slide.variant ?? null,
-          slide.label ?? null,
-          slide.chapterLabel ?? null,
-          slide.heading ?? null,
-          slide.summary ?? null,
-          slide.body ?? null,
-          slide.takeaway ?? null,
-          slide.imageUri ?? null,
-          slide.anchor.sourcePageIndex,
-          slide.anchor.blockOffset,
+          generation,
+        );
+        await txn.runAsync(
+          `UPDATE documents SET slide_count = ?, updated_at = ? WHERE id = ?`,
+          validated.length,
+          new Date().toISOString(),
+          documentId,
+        );
+        await txn.runAsync(
+          `DELETE FROM slides_staged WHERE document_id = ? AND generation = ?`,
+          documentId,
+          generation,
+        );
+      });
+
+      return generation;
+    } catch (err) {
+      await db
+        .runAsync(
+          `DELETE FROM slides_staged WHERE document_id = ? AND generation = ?`,
+          documentId,
+          generation,
+        )
+        .catch(() => undefined);
+      throw err;
+    }
+  },
+
+  async upsertImportJob(job) {
+    await this.init();
+    const db = await getDb();
+    await db.runAsync(
+      `INSERT INTO import_jobs (
+        id, document_id, status, processed_pages, total_pages, generation,
+        error_message, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        status = excluded.status,
+        processed_pages = excluded.processed_pages,
+        total_pages = excluded.total_pages,
+        generation = excluded.generation,
+        error_message = excluded.error_message,
+        updated_at = excluded.updated_at`,
+      job.id,
+      job.documentId,
+      job.status,
+      Math.max(0, Math.trunc(job.processedPages)),
+      Math.max(0, Math.trunc(job.totalPages)),
+      job.generation ?? null,
+      job.errorMessage ?? null,
+      job.createdAt,
+      job.updatedAt,
+    );
+  },
+
+  async listImportJobs(documentId) {
+    await this.init();
+    const db = await getDb();
+    const rows = documentId
+      ? await db.getAllAsync<ImportJobRow>(
+          `SELECT * FROM import_jobs WHERE document_id = ? ORDER BY updated_at DESC`,
+          documentId,
+        )
+      : await db.getAllAsync<ImportJobRow>(
+          `SELECT * FROM import_jobs ORDER BY updated_at DESC`,
+        );
+    return rows.map(rowToImportJob);
+  },
+
+  async recoverInterruptedImports(nowIso = new Date().toISOString()) {
+    await this.init();
+    const db = await getDb();
+    const jobs = await this.listImportJobs();
+    const recovered: ImportJob[] = [];
+
+    for (const job of jobs) {
+      if (!isActiveImportStatus(job.status)) {
+        continue;
+      }
+      const doc = await db.getFirstAsync<DocumentRow>(
+        `SELECT * FROM documents WHERE id = ?`,
+        job.documentId,
+      );
+      if (doc && doc.status === 'ready' && doc.slide_count > 0 && job.generation === undefined) {
+        const reconciled: ImportJob = { ...job, status: 'completed', updatedAt: nowIso };
+        await this.upsertImportJob(reconciled);
+        recovered.push(reconciled);
+        continue;
+      }
+      if (job.generation !== undefined) {
+        await db
+          .runAsync(
+            `DELETE FROM slides_staged WHERE document_id = ? AND generation = ?`,
+            job.documentId,
+            job.generation,
+          )
+          .catch(() => undefined);
+      }
+      const failedJob: ImportJob = {
+        ...job,
+        status: 'failed',
+        errorMessage: 'Import was interrupted before completion.',
+        updatedAt: nowIso,
+      };
+      await this.upsertImportJob(failedJob);
+      recovered.push(failedJob);
+
+      if (doc && doc.status === 'parsing') {
+        await db.runAsync(
+          `UPDATE documents SET status = ?, error_message = ?, updated_at = ? WHERE id = ?`,
+          'error',
+          'Import was interrupted — tap Retry to re-convert.',
+          nowIso,
+          job.documentId,
         );
       }
-      await txn.runAsync(
-        `UPDATE documents SET slide_count = ?, updated_at = ? WHERE id = ?`,
-        validated.length,
-        new Date().toISOString(),
-        documentId,
-      );
-    });
+    }
+
+    // Clean any orphaned staged rows and un-tracked documents left in `parsing`.
+    await db.runAsync(`DELETE FROM slides_staged`).catch(() => undefined);
+    await db.runAsync(
+      `UPDATE documents SET status = ?, error_message = ?, updated_at = ?
+       WHERE deleted_at IS NULL AND status = 'parsing'`,
+      'error',
+      'Import was interrupted — tap Retry to re-convert.',
+      nowIso,
+    );
+
+    return recovered;
   },
 
   async saveReadingProgress(

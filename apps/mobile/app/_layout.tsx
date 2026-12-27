@@ -26,6 +26,7 @@ export default function RootLayout() {
     let cancelled = false;
     scrollRepository
       .init()
+      .then(() => scrollRepository.recoverInterruptedImports())
       .then(() => ensureStarterLibrary())
       .then(() => scrollRepository.getPrefs())
       .then((prefs) => {

@@ -127,4 +127,121 @@ describe('pdfjsAdapter', () => {
     expect(combined).toContain('Chapter 1 · 14');
     expect(combined).toContain('Introduction · iv');
   });
+
+  it('F04: transforms text coordinates accurately across 0/90/180/270 rotations, landscape, and CropBox offsets', () => {
+    const cases: Array<{
+      name: string;
+      pageWidth: number;
+      pageHeight: number;
+      viewportTransform: number[];
+      itemTransform: number[];
+      itemWidth: number;
+      expectedX: number;
+      expectedY: number;
+    }> = [
+      {
+        name: '0deg',
+        pageWidth: 600,
+        pageHeight: 800,
+        viewportTransform: [1, 0, 0, -1, 0, 800],
+        itemTransform: [12, 0, 0, 12, 40, 720],
+        itemWidth: 100,
+        expectedX: 40,
+        expectedY: 68,
+      },
+      {
+        name: '90deg landscape',
+        pageWidth: 800,
+        pageHeight: 600,
+        viewportTransform: [0, 1, 1, 0, 0, 0],
+        itemTransform: [0, 12, -12, 0, 80, 100],
+        itemWidth: 100,
+        expectedX: 100,
+        expectedY: 68,
+      },
+      {
+        name: '180deg',
+        pageWidth: 600,
+        pageHeight: 800,
+        viewportTransform: [-1, 0, 0, 1, 600, 0],
+        itemTransform: [-12, 0, 0, -12, 560, 80],
+        itemWidth: 100,
+        expectedX: 40,
+        expectedY: 68,
+      },
+      {
+        name: '270deg',
+        pageWidth: 800,
+        pageHeight: 600,
+        viewportTransform: [0, -1, -1, 0, 800, 600],
+        itemTransform: [0, -12, 12, 0, 520, 700],
+        itemWidth: 100,
+        expectedX: 100,
+        expectedY: 68,
+      },
+      {
+        name: 'CropBox offset [50,50,550,750]',
+        pageWidth: 500,
+        pageHeight: 700,
+        viewportTransform: [1, 0, 0, -1, -50, 750],
+        itemTransform: [12, 0, 0, 12, 90, 670],
+        itemWidth: 100,
+        expectedX: 40,
+        expectedY: 68,
+      },
+    ];
+
+    for (const tc of cases) {
+      const page = convertPdfJsTextContentToPage({
+        pageIndex: 0,
+        pageWidth: tc.pageWidth,
+        pageHeight: tc.pageHeight,
+        viewportTransform: tc.viewportTransform,
+        textContent: {
+          items: [
+            {
+              str: tc.name,
+              transform: tc.itemTransform,
+              width: tc.itemWidth,
+              height: 12,
+              fontName: 'f1',
+            },
+          ],
+        },
+      });
+      expect(page.blocks, tc.name).toHaveLength(1);
+      expect(Math.round(page.blocks[0]!.x), `${tc.name} x`).toBe(tc.expectedX);
+      expect(Math.round(page.blocks[0]!.y), `${tc.name} y`).toBe(tc.expectedY);
+    }
+  });
+
+  it('F05: keeps table cells, sidebars, captions, and footnotes separated from body prose', () => {
+    const page = convertPdfJsTextContentToPage({
+      pageIndex: 0,
+      pageWidth: 600,
+      pageHeight: 800,
+      textContent: {
+        items: [
+          // Full-width prose line followed by multi-cell table row directly underneath
+          pdfItem('Summary table below shows recall scores.', 40, 650, 320, 12),
+          pdfItem('Metric', 40, 634, 60, 12),
+          pdfItem('Score', 280, 634, 60, 12),
+          // Sidebar / right caption
+          pdfItem('Fig. 1 Caption', 420, 580, 120, 10),
+          // Body paragraph in main column
+          pdfItem('Main narrative paragraph stays intact.', 40, 580, 260, 12),
+          // Footnote in footer band (below 88% height = y >= 704 top-left -> pdfY <= 96)
+          pdfItem('1. Source citation note.', 40, 60, 200, 9),
+        ],
+      },
+    });
+
+    const texts = page.blocks.map((b) => b.text);
+    expect(texts).toContain('Summary table below shows recall scores.');
+    expect(texts).toContain('Metric');
+    expect(texts).toContain('Score');
+    expect(texts).toContain('Fig. 1 Caption');
+    expect(texts).toContain('Main narrative paragraph stays intact.');
+    expect(texts).toContain('1. Source citation note.');
+  });
 });

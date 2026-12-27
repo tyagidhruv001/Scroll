@@ -9,12 +9,31 @@ import {
   PDF_SECURITY_LIMITS,
   ReaderPrefsSchema,
   ReadingStatsSchema,
+  SLIDE_EXTRACTION_VERSION,
+  SLIDE_LAYOUT_VERSION,
   SlideNoteSchema,
   SlideSchema,
 } from '../index';
 
 describe('@scroll/contracts', () => {
-  it('accepts a valid slide referencing a local file URI and editorial variant', () => {
+  it('accepts a valid slide referencing a local file URI, editorial variant, and typed blocks', () => {
+    const blocks = [
+      { type: 'heading' as const, text: 'Section A', level: 2 as const, isChapter: false, fontSize: 18, blockIndex: 0 },
+      { type: 'paragraph' as const, text: 'Paragraph text.', blockIndex: 1, sourcePage: 0, sourceBlockIndex: 1 },
+      { type: 'list' as const, ordered: true, items: ['One', 'Two'], blockIndex: 2 },
+      { type: 'quote' as const, text: 'Quoted insight.', blockIndex: 3 },
+      {
+        type: 'table' as const,
+        rows: ['Metric | Value', 'Latency | 12ms'],
+        tableRows: [{ cells: ['Metric', 'Value'] }, { cells: ['Latency', '12ms'] }],
+        tableConfidence: 'low' as const,
+        uncertain: true,
+        blockIndex: 4,
+      },
+      { type: 'toc' as const, entries: ['Intro · 1', 'Methods · 5'], blockIndex: 5 },
+      { type: 'image' as const, uri: 'file:///cache/figures/fig-1.jpg', caption: 'Fig. 1', blockIndex: 6 },
+      { type: 'equation' as const, text: 'E = mc^2', blockIndex: 7 },
+    ];
     const parsed = SlideSchema.safeParse({
       id: 'doc-1:0',
       kind: 'mixed',
@@ -22,10 +41,50 @@ describe('@scroll/contracts', () => {
       label: '01',
       heading: 'Chapter 1',
       body: 'Reflowed slide content.',
+      blocks,
+      extractionVersion: SLIDE_EXTRACTION_VERSION,
+      layoutVersion: SLIDE_LAYOUT_VERSION,
       imageUri: 'file:///cache/figures/slide-0.jpg',
       anchor: { documentId: 'doc-1', sourcePageIndex: 0, blockOffset: 0 },
     });
     expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.blocks).toHaveLength(8);
+      expect(parsed.data.blocks?.[4]).toMatchObject({
+        type: 'table',
+        tableConfidence: 'low',
+        uncertain: true,
+      });
+      expect(parsed.data.extractionVersion).toBe(SLIDE_EXTRACTION_VERSION);
+      expect(parsed.data.layoutVersion).toBe(SLIDE_LAYOUT_VERSION);
+    }
+  });
+
+  it('rejects unsafe image URIs and unexpected binary fields inside ContentBlock', () => {
+    expect(
+      SlideSchema.safeParse({
+        id: 'doc-1:b1',
+        kind: 'mixed',
+        blocks: [{ type: 'image', uri: 'data:image/png;base64,AAAA', blockIndex: 0 }],
+        anchor: { documentId: 'doc-1', sourcePageIndex: 0, blockOffset: 0 },
+      }).success,
+    ).toBe(false);
+    expect(
+      SlideSchema.safeParse({
+        id: 'doc-1:b2',
+        kind: 'mixed',
+        blocks: [{ type: 'image', uri: 'https://evil.example/x.png', blockIndex: 0 }],
+        anchor: { documentId: 'doc-1', sourcePageIndex: 0, blockOffset: 0 },
+      }).success,
+    ).toBe(false);
+    expect(
+      SlideSchema.safeParse({
+        id: 'doc-1:b3',
+        kind: 'text',
+        blocks: [{ type: 'paragraph', text: 'Hi', blockIndex: 0, pdfBytes: 'AAAA' }],
+        anchor: { documentId: 'doc-1', sourcePageIndex: 0, blockOffset: 0 },
+      }).success,
+    ).toBe(false);
   });
 
   it('rejects base64 data URIs, remote URLs, and unknown schemes on slides', () => {

@@ -23,7 +23,17 @@ export interface RawPageInput {
 export type ReelSlideKind = 'text' | 'image' | 'mixed';
 export type ReelSlideVariant = 'standard' | 'chapter' | 'quote' | 'keypoint';
 
-export interface HeadingBlock {
+export interface BlockSourceMeta {
+  id?: string;
+  sourcePage?: number;
+  sourceBlockIndex?: number;
+}
+
+export interface TableRow {
+  cells: string[];
+}
+
+export interface HeadingBlock extends BlockSourceMeta {
   type: 'heading';
   text: string;
   level: 1 | 2 | 3;
@@ -32,44 +42,51 @@ export interface HeadingBlock {
   blockIndex: number;
 }
 
-export interface ParagraphBlock {
+export interface ParagraphBlock extends BlockSourceMeta {
   type: 'paragraph';
   text: string;
   blockIndex: number;
 }
 
-export interface ListBlock {
+export interface ListBlock extends BlockSourceMeta {
   type: 'list';
   ordered: boolean;
   items: string[];
   blockIndex: number;
 }
 
-export interface QuoteBlock {
+export interface QuoteBlock extends BlockSourceMeta {
   type: 'quote';
   text: string;
   blockIndex: number;
 }
 
-export interface TableBlock {
+export interface TableBlock extends BlockSourceMeta {
   type: 'table';
+  /** Serialized text rows (kept for backwards compatibility and rendering). */
   rows: string[];
+  /** Structured row/cell representation preserved prior to final rendering. */
+  tableRows?: TableRow[];
+  /** Explicit honesty flag: geometric/irregular PDF tables are marked `'low'` / `uncertain: true`. */
+  tableConfidence?: 'high' | 'low';
+  uncertain?: boolean;
   blockIndex: number;
 }
 
-export interface ImageBlock {
+export interface ImageBlock extends BlockSourceMeta {
   type: 'image';
   uri: string;
+  caption?: string;
   blockIndex: number;
 }
 
-export interface EquationBlock {
+export interface EquationBlock extends BlockSourceMeta {
   type: 'equation';
   text: string;
   blockIndex: number;
 }
 
-export interface TocBlock {
+export interface TocBlock extends BlockSourceMeta {
   type: 'toc';
   entries: string[];
   blockIndex: number;
@@ -85,6 +102,17 @@ export type ContentBlock =
   | ImageBlock
   | EquationBlock;
 
+export interface RemovedBoilerplateBlock {
+  pageIndex: number;
+  blockIndex: number;
+  text: string;
+  reason: string;
+  score: number;
+  y: number;
+  height: number;
+  fontSize: number;
+}
+
 export interface ReelSlideAnchor {
   documentId: string;
   sourcePageIndex: number;
@@ -99,6 +127,8 @@ export interface ReelSlideOutput {
   chapterLabel?: string;
   heading?: string;
   body: string;
+  /** Structured blocks preserved alongside formatted `body` until final rendering. */
+  blocks?: ContentBlock[];
   summary?: string;
   takeaway?: string;
   imageUri?: string;

@@ -17,6 +17,9 @@ dist/
 web-build/
 expo-env.d.ts
 
+# Generated web worker bundle (regenerated via `build:pdf-worker` / `export:web`)
+apps/mobile/public/pdfjs/process-worker.mjs
+
 # CNG generated native directories (regenerated via `expo prebuild`)
 apps/mobile/android/
 apps/mobile/ios/
@@ -63,6 +66,7 @@ coverage/
 .DS_Store
 Thumbs.db
 .idea/
+.codeglitter/
 *.swp
 *.swo
 *.log

@@ -115,4 +115,63 @@ describe('repaginateSlidesForViewport', () => {
     expect(countWrappedLines('one two three four five six', 10)).toBe(3);
     expect(countWrappedLines('a'.repeat(25), 10)).toBe(3);
   });
+
+  it('re-emits exact fresh blocks[] per repaginated slide and preserves list/table metadata across splits', () => {
+    const slideWithBlocks: PaginatableSlide = {
+      id: 'doc_blk:0',
+      kind: 'text',
+      variant: 'standard',
+      chapterLabel: 'Page 1',
+      body: 'fallback string should not override blocks',
+      blocks: [
+        { type: 'list', ordered: true, items: ['Alpha item', 'Beta item'], blockIndex: 0 },
+        {
+          type: 'table',
+          rows: ['R1 | 10', 'R2 | 20', 'R3 | 30', 'R4 | 40', 'R5 | 50', 'R6 | 60'],
+          tableRows: [
+            { cells: ['R1', '10'] },
+            { cells: ['R2', '20'] },
+            { cells: ['R3', '30'] },
+            { cells: ['R4', '40'] },
+            { cells: ['R5', '50'] },
+            { cells: ['R6', '60'] },
+          ],
+          tableConfidence: 'low',
+          uncertain: true,
+          blockIndex: 1,
+        },
+      ],
+      anchor: { documentId: 'doc_blk', sourcePageIndex: 0, blockOffset: 0 },
+    };
+
+    const split = repaginateSlidesForViewport([slideWithBlocks], {
+      charsPerLine: 26,
+      maxLines: 6,
+    });
+    expect(split.length).toBeGreaterThanOrEqual(2);
+
+    const allEmittedBlocks = split.flatMap((s) => s.slide.blocks ?? []);
+    const listBlock = allEmittedBlocks.find((b) => b.type === 'list');
+    expect(listBlock).toMatchObject({
+      type: 'list',
+      ordered: true,
+      items: ['Alpha item', 'Beta item'],
+    });
+
+    const tableBlocks = allEmittedBlocks.filter((b) => b.type === 'table');
+    expect(tableBlocks.length).toBeGreaterThanOrEqual(1);
+    const totalRows = tableBlocks.reduce((acc, b) => acc + b.rows.length, 0);
+    const totalStructuredRows = tableBlocks.reduce(
+      (acc, b) => acc + (b.tableRows?.length ?? 0),
+      0,
+    );
+    expect(totalRows).toBe(6);
+    expect(totalStructuredRows).toBe(6);
+    for (const tb of tableBlocks) {
+      expect(tb.tableConfidence).toBe('low');
+      expect(tb.uncertain).toBe(true);
+    }
+    // No stale blocks duplicated onto second slide.
+    expect(split[1]?.slide.blocks?.some((b) => b.type === 'list')).toBe(false);
+  });
 });
