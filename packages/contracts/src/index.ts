@@ -188,6 +188,41 @@ export const ContentBlockSchema = z.discriminatedUnion('type', [
     .strict(),
 ]);
 
+export const RequiredBlockSourceMetaSchema = z.object({
+  id: z.string().min(1).max(200),
+  sourcePage: z.number().int().nonnegative(),
+  sourceBlockIndex: z.number().int().nonnegative(),
+  bounds: BlockBoundsSchema.optional(),
+});
+
+/**
+ * Validates that every block on a newly extracted slide carries mandatory source
+ * traceability fields (id, sourcePage, sourceBlockIndex). Legacy stored slides may
+ * omit these fields on SlideSchema for backward compatibility.
+ */
+export function findBlocksMissingSourceMeta(slide: {
+  blocks?: ReadonlyArray<{ id?: string; sourcePage?: number; sourceBlockIndex?: number }>;
+}): number[] {
+  if (!slide.blocks || slide.blocks.length === 0) {
+    return [];
+  }
+  const missing: number[] = [];
+  for (let i = 0; i < slide.blocks.length; i += 1) {
+    const b = slide.blocks[i]!;
+    if (
+      typeof b.id !== 'string' ||
+      b.id.length === 0 ||
+      typeof b.sourcePage !== 'number' ||
+      b.sourcePage < 0 ||
+      typeof b.sourceBlockIndex !== 'number' ||
+      b.sourceBlockIndex < 0
+    ) {
+      missing.push(i);
+    }
+  }
+  return missing;
+}
+
 export const SlideSchema = z.object({
   id: SlideIdSchema,
   kind: SlideKindSchema,

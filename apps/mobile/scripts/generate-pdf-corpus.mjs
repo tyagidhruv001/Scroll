@@ -257,6 +257,262 @@ fixtures.push(
   },
 );
 
+
+// Helper for valid-xref PDFs with arbitrary XObjects, vector paths, and optional Type3 ToUnicode fonts.
+function buildRichPdf(pages) {
+  const objects = [];
+  const addObj = (body) => {
+    objects.push(body);
+    return objects.length;
+  };
+  const fontId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+  const pageIds = [];
+
+  for (const page of pages) {
+    const xObjRefs = [];
+    if (Array.isArray(page.images)) {
+      for (const img of page.images) {
+        const colorspace = img.gray ? '/DeviceGray' : '/DeviceRGB';
+        const data = Buffer.from(img.data);
+        const imgId = addObj(
+          `<< /Type /XObject /Subtype /Image /Width ${img.w} /Height ${img.h} /ColorSpace ${colorspace} /BitsPerComponent 8 /Length ${data.length} >>\nstream\n${data.toString('binary')}\nendstream`,
+        );
+        xObjRefs.push(`/${img.name} ${imgId} 0 R`);
+      }
+    }
+
+    const extraFonts = [];
+    if (page.unicodeStrings && page.unicodeStrings.length > 0) {
+      // Type3 font + valid UTF-16BE ToUnicode CMap (pure synthetic, zero embedded TTF required).
+      const charProcId = addObj('<< /Length 17 >>\nstream\n500 0 0 0 400 700 d1\nendstream');
+      const entries = page.unicodeStrings.map((entry) => {
+        const hex = Buffer.from(entry.unicode, 'utf16le').swap16().toString('hex').toUpperCase();
+        return `<${entry.code.toString(16).padStart(2, '0').toUpperCase()}> <${hex}>`;
+      });
+      const cmap = [
+        '/CIDInit /ProcSet findresource begin',
+        '12 dict begin',
+        'begincmap',
+        '/CIDSystemInfo << /Registry (Scroll) /Ordering (UCS) /Supplement 0 >> def',
+        '/CMapName /Scroll-Unicode def',
+        '/CMapType 2 def',
+        '1 begincodespacerange',
+        '<00> <FF>',
+        'endcodespacerange',
+        `${entries.length} beginbfchar`,
+        ...entries,
+        'endbfchar',
+        'endcmap',
+        'CMapName currentdict /CMap defineresource pop',
+        'end',
+        'end',
+      ].join('\n');
+      const cmapId = addObj(`<< /Length ${Buffer.byteLength(cmap, 'utf8')} >>\nstream\n${cmap}\nendstream`);
+      const encDiffs = page.unicodeStrings.map((e) => `${e.code} /g${e.code}`).join(' ');
+      const charProcs = page.unicodeStrings.map((e) => `/g${e.code} ${charProcId} 0 R`).join(' ');
+      const widths = Array.from({ length: page.unicodeStrings.length }, () => 500).join(' ');
+      const firstChar = Math.min(...page.unicodeStrings.map((e) => e.code));
+      const lastChar = Math.max(...page.unicodeStrings.map((e) => e.code));
+      const encId = addObj(`<< /Type /Encoding /Differences [${encDiffs}] >>`);
+      const uFontId = addObj(
+        `<< /Type /Font /Subtype /Type3 /FontBBox [0 0 500 700] /FontMatrix [0.001 0 0 0.001 0 0] /FirstChar ${firstChar} /LastChar ${lastChar} /Widths [${widths}] /Encoding ${encId} 0 R /CharProcs << ${charProcs} >> /ToUnicode ${cmapId} 0 R >>`,
+      );
+      extraFonts.push(`/F2 ${uFontId} 0 R`);
+    }
+
+    const parts = [];
+    if (page.rawOps) parts.push(page.rawOps);
+    for (const it of page.items || []) {
+      const fn = it.font || 'F1';
+      if (it.hex) {
+        parts.push(`BT /${fn} ${it.size ?? 12} Tf 1 0 0 1 ${it.x} ${it.y} Tm <${it.hex}> Tj ET`);
+      } else {
+        parts.push(`BT /${fn} ${it.size ?? 12} Tf 1 0 0 1 ${it.x} ${it.y} Tm (${pdfEscape(it.text)}) Tj ET`);
+      }
+    }
+    const ops = parts.join('\n');
+    const contentId = addObj(
+      `<< /Length ${Buffer.byteLength(ops, 'binary')} >>\nstream\n${ops}\nendstream`,
+    );
+    const xObjDict = xObjRefs.length > 0 ? ` /XObject << ${xObjRefs.join(' ')} >>` : '';
+    const fontDict = ['/F1 ' + fontId + ' 0 R', ...extraFonts].join(' ');
+    const pageId = addObj(
+      `<< /Type /Page /Parent PAGES_REF /MediaBox [0 0 ${page.width ?? 612} ${page.height ?? 792}] /Resources << /Font << ${fontDict} >>${xObjDict} >> /Contents ${contentId} 0 R >>`,
+    );
+    pageIds.push(pageId);
+  }
+
+  const pagesId = addObj(
+    `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`,
+  );
+  for (const pid of pageIds) {
+    objects[pid - 1] = objects[pid - 1].replace('PAGES_REF', `${pagesId} 0 R`);
+  }
+  const catalogId = addObj(`<< /Type /Catalog /Pages ${pagesId} 0 R >>`);
+
+  let out = '%PDF-1.7\n%\xe2\xe3\xcf\xd3\n';
+  const offsets = [0];
+  for (let i = 0; i < objects.length; i += 1) {
+    offsets.push(Buffer.byteLength(out, 'binary'));
+    out += `${i + 1} 0 obj\n${objects[i]}\nendobj\n`;
+  }
+  const xrefOffset = Buffer.byteLength(out, 'binary');
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i += 1) {
+    out += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  out += `trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(out, 'binary');
+}
+
+function makeRaster(w, h, gray, seed) {
+  const channels = gray ? 1 : 3;
+  const buf = Buffer.alloc(w * h * channels);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const idx = (y * w + x) * channels;
+      const v = (x * 7 + y * 13 + seed * 31) % 256;
+      if (gray) {
+        buf[idx] = v;
+      } else {
+        buf[idx] = v;
+        buf[idx + 1] = (v + 85) % 256;
+        buf[idx + 2] = (v + 170) % 256;
+      }
+    }
+  }
+  return buf;
+}
+
+// Realistic extended corpus (18–24) with valid xref tables.
+fixtures.push(
+  {
+    name: '18-scanned-image-only.pdf',
+    buf: buildRichPdf([
+      {
+        images: [{ name: 'Im0', w: 64, h: 64, gray: true, data: makeRaster(64, 64, true, 1) }],
+        rawOps: 'q 540 0 0 700 36 46 cm /Im0 Do Q',
+        items: [],
+      },
+    ]),
+  },
+  {
+    name: '19-image-heavy-captions.pdf',
+    buf: buildRichPdf([
+      {
+        images: [
+          { name: 'Im0', w: 32, h: 32, gray: false, data: makeRaster(32, 32, false, 2) },
+          { name: 'Im1', w: 32, h: 32, gray: false, data: makeRaster(32, 32, false, 3) },
+          { name: 'Im2', w: 32, h: 32, gray: false, data: makeRaster(32, 32, false, 4) },
+          { name: 'Im3', w: 32, h: 32, gray: false, data: makeRaster(32, 32, false, 5) },
+        ],
+        rawOps: [
+          'q 220 0 0 180 50 560 cm /Im0 Do Q',
+          'q 220 0 0 180 320 560 cm /Im1 Do Q',
+          'q 220 0 0 180 50 300 cm /Im2 Do Q',
+          'q 220 0 0 180 320 300 cm /Im3 Do Q',
+        ].join('\n'),
+        items: [
+          { x: 50, y: 760, size: 16, text: 'Image-Heavy Report Sample' },
+          { x: 50, y: 540, size: 10, text: 'Figure 1: Synthetic thermal raster map.' },
+          { x: 320, y: 540, size: 10, text: 'Figure 2: Synthetic elevation tile.' },
+          { x: 50, y: 280, size: 10, text: 'Figure 3: Synthetic spectrum chart.' },
+          { x: 320, y: 280, size: 10, text: 'Figure 4: Synthetic calibration plate.' },
+        ],
+      },
+    ]),
+  },
+  {
+    name: '20-complex-merged-table.pdf',
+    buf: buildRichPdf([
+      {
+        rawOps: '0.5 w 50 610 490 120 re S 50 700 m 540 700 l S 50 670 m 540 670 l S 50 640 m 540 640 l S 210 610 m 210 700 l S 375 610 m 375 700 l S',
+        items: [
+          { x: 185, y: 711, size: 12, text: 'Quarterly Reliability Summary (Merged Header)' },
+          { x: 60, y: 681, size: 10, text: 'Subsystem' },
+          { x: 220, y: 681, size: 10, text: 'P95 Latency' },
+          { x: 385, y: 681, size: 10, text: 'Error Rate' },
+          { x: 60, y: 651, size: 10, text: 'PDF Worker' },
+          { x: 220, y: 651, size: 10, text: '112 ms' },
+          { x: 385, y: 651, size: 10, text: '0.0%' },
+          { x: 60, y: 621, size: 10, text: 'IndexedDB Store' },
+          { x: 220, y: 621, size: 10, text: '9 ms' },
+          { x: 385, y: 621, size: 10, text: '0.0%' },
+        ],
+      },
+    ]),
+  },
+  {
+    name: '21-footnotes-and-references.pdf',
+    buf: buildRichPdf([
+      {
+        items: [
+          { x: 50, y: 740, size: 18, text: 'Local Storage Architecture Notes' },
+          { x: 50, y: 700, size: 11, text: 'Scroll keeps user PDFs strictly inside browser storage [1].' },
+          { x: 50, y: 680, size: 11, text: 'Transactional leases prevent cross-tab races during import [2].' },
+          { x: 50, y: 630, size: 13, text: 'References' },
+          { x: 50, y: 608, size: 10, text: '[1] W3C Indexed Database API 3.0 Specification.' },
+          { x: 50, y: 590, size: 10, text: '[2] W3C Web Locks API Living Standard.' },
+          { x: 50, y: 74, size: 9, text: '1. Tested against Chromium 159 without external CDN calls.' },
+          { x: 50, y: 58, size: 9, text: '2. Fencing tokens guard against expired lease publication.' },
+        ],
+        rawOps: '0.5 w 50 88 m 260 88 l S',
+      },
+    ]),
+  },
+  {
+    name: '22-mixed-layout-multi-band.pdf',
+    buf: buildRichPdf([
+      {
+        items: [
+          { x: 50, y: 748, size: 20, text: 'Mixed Multi-Band Research Article Header Spanning Full Width' },
+          { x: 50, y: 696, size: 11, text: 'Upper left column opening sentence.' },
+          { x: 50, y: 678, size: 11, text: 'Upper left column second sentence.' },
+          { x: 320, y: 696, size: 11, text: 'Upper right column opening sentence.' },
+          { x: 320, y: 678, size: 11, text: 'Upper right column second sentence.' },
+          { x: 50, y: 620, size: 14, text: 'Full-Width Mid-Page Key Finding Banner Spanning Across Columns' },
+          { x: 50, y: 568, size: 11, text: 'Lower left conclusion detail line.' },
+          { x: 320, y: 568, size: 11, text: 'Lower right conclusion detail line.' },
+        ],
+      },
+    ]),
+  },
+  {
+    name: '23-unicode-multilingual-cmap.pdf',
+    buf: buildRichPdf([
+      {
+        unicodeStrings: [
+          { code: 1, unicode: 'مرحبا بالعالم' },
+          { code: 2, unicode: 'नमस्ते दुनिया' },
+          { code: 3, unicode: '日本語と中文テスト' },
+          { code: 4, unicode: '∑ ∫ √ ≤ ∞' },
+        ],
+        items: [
+          { x: 50, y: 740, size: 16, text: 'Unicode Multilingual ToUnicode CMap Fixture' },
+          { x: 50, y: 700, size: 12, font: 'F2', hex: '01' },
+          { x: 50, y: 672, size: 12, font: 'F2', hex: '02' },
+          { x: 50, y: 644, size: 12, font: 'F2', hex: '03' },
+          { x: 50, y: 616, size: 12, font: 'F2', hex: '04' },
+        ],
+      },
+    ]),
+  },
+  {
+    name: '24-large-images-multipage.pdf',
+    buf: buildRichPdf(
+      Array.from({ length: 20 }, (_, i) => ({
+        images: [{ name: 'Im0', w: 16, h: 16, gray: false, data: makeRaster(16, 16, false, i + 10) }],
+        rawOps: 'q 120 0 0 90 50 560 cm /Im0 Do Q',
+        items: [
+          { x: 50, y: 740, size: 14, text: `Section ${i + 1}: Field Survey Observation` },
+          { x: 50, y: 700, size: 11, text: `Distinct narrative paragraph number ${i + 1} describing unique sample measurements taken on station alpha-${i + 1}.` },
+          { x: 50, y: 538, size: 10, text: `Figure ${i + 1}: Raster snapshot for station alpha-${i + 1}.` },
+        ],
+      })),
+    ),
+  },
+);
+
 for (const fx of fixtures) {
   fs.writeFileSync(path.join(outDir, fx.name), fx.buf);
 }

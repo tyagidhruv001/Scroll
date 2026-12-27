@@ -151,6 +151,8 @@ function createSwHarness(swSource, options = {}) {
     Math,
     Object,
     parseInt,
+    Date,
+    JSON,
   });
 
   async function dispatchLifecycle(type, data) {
@@ -166,14 +168,14 @@ function createSwHarness(swSource, options = {}) {
     await waited;
   }
 
-  async function dispatchMessage(data, sourceUrl, origin, sourceId) {
+  async function dispatchMessage(data, sourceUrl, origin, sourceId, postMessageSpy) {
     const handler = listeners.get('message');
     assert.ok(handler, 'Missing message listener');
     let waited = Promise.resolve();
     handler({
       data,
       origin,
-      source: sourceUrl || sourceId ? { url: sourceUrl, id: sourceId } : undefined,
+      source: sourceUrl || sourceId || postMessageSpy ? { url: sourceUrl, id: sourceId, postMessage: postMessageSpy } : undefined,
       waitUntil(p) {
         waited = p;
       },
@@ -473,7 +475,98 @@ async function runTests() {
     assert.equal(rt.has('/assets/big.png'), false, 'oversized runtime entry must be evicted immediately');
   }
 
-  console.log('SW_BEHAVIOR_TESTS_PASSED (8 suites)');
+
+  // 8. Missing Content-Length measures actual bytes & skips giant headerless response.
+  {
+    const harness = createSwHarness(swTemplate, {
+      initialStores: [
+        ['scroll-shell-v1', new Map()],
+        ['scroll-runtime-v1', new Map()],
+      ],
+      fetch: async (req) => {
+        const u = typeof req === 'string' ? req : req.url;
+        if (u.includes('huge-nolength.png')) {
+          return harness.makeResponse('x'.repeat(16 * 1024 * 1024 + 32), 200, 'image/png');
+        }
+        return harness.makeResponse('y'.repeat(2048), 200, 'image/png');
+      },
+    });
+    const okRes = await harness.dispatchFetch(`${ORIGIN}/assets/measured.png`);
+    assert.equal(okRes.status, 200);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(harness.stores.get('scroll-runtime-v1').has('/assets/measured.png'), true);
+
+    const metaRaw = await harness.stores.get('scroll-runtime-meta-v1')?.get('/__scroll_runtime_meta__')?.text();
+    assert.ok(metaRaw, 'runtime metadata cache must persist byte accounting');
+    assert.equal(JSON.parse(metaRaw)['/assets/measured.png']?.bytes, 2048, 'must measure actual bytes when Content-Length is missing');
+
+    const hugeRes = await harness.dispatchFetch(`${ORIGIN}/assets/huge-nolength.png`);
+    assert.equal(hugeRes.status, 200);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(harness.stores.get('scroll-runtime-v1').has('/assets/huge-nolength.png'), false, 'oversized headerless response must not be stored');
+  }
+
+  // 9. True LRU eviction (accessing oldest entry keeps it alive and evicts next-oldest).
+  {
+    const runtimeEntries = new Map();
+    const meta = {};
+    for (let i = 0; i < 60; i += 1) {
+      runtimeEntries.set(`/assets/lru-${i}.png`, makeResponse('x', 200, 'image/png'));
+      meta[`/assets/lru-${i}.png`] = { bytes: 100, lastAccess: i + 1 };
+    }
+    const harness = createSwHarness(swTemplate, {
+      initialStores: [
+        ['scroll-shell-v1', new Map()],
+        ['scroll-runtime-v1', runtimeEntries],
+        ['scroll-runtime-meta-v1', new Map([['/__scroll_runtime_meta__', makeResponse(JSON.stringify(meta), 200, 'application/json')]])],
+      ],
+      fetch: async () => harness.makeResponse('new', 200, 'image/png', { contentLength: 100 }),
+    });
+    // Touch lru-0 so it becomes MRU; lru-1 becomes true LRU victim.
+    await harness.dispatchFetch(`${ORIGIN}/assets/lru-0.png`);
+    await new Promise((r) => setTimeout(r, 20));
+    await harness.dispatchFetch(`${ORIGIN}/assets/lru-60.png`);
+    await new Promise((r) => setTimeout(r, 30));
+    const rt = harness.stores.get('scroll-runtime-v1');
+    assert.equal(rt.has('/assets/lru-0.png'), true, 'recently accessed entry must survive LRU eviction');
+    assert.equal(rt.has('/assets/lru-1.png'), false, 'least recently used entry must be evicted');
+  }
+
+  // 10. Protects /pdfjs/ runtime entries during active PDF processing & replies to GET_VERSION.
+  {
+    const runtimeEntries = new Map([['/pdfjs/pdf.min.mjs', makeResponse('pdf', 200, 'application/javascript')]]);
+    const meta = { '/pdfjs/pdf.min.mjs': { bytes: 100, lastAccess: 1 } };
+    for (let i = 0; i < 59; i += 1) {
+      runtimeEntries.set(`/assets/pin-${i}.png`, makeResponse('x', 200, 'image/png'));
+      meta[`/assets/pin-${i}.png`] = { bytes: 100, lastAccess: i + 2 };
+    }
+    const harness = createSwHarness(swTemplate, {
+      initialStores: [
+        ['scroll-shell-v1', new Map()],
+        ['scroll-runtime-v1', runtimeEntries],
+        ['scroll-runtime-meta-v1', new Map([['/__scroll_runtime_meta__', makeResponse(JSON.stringify(meta), 200, 'application/json')]])],
+      ],
+      fetch: async () => harness.makeResponse('new', 200, 'image/png', { contentLength: 100 }),
+    });
+    let versionReply = null;
+    await harness.dispatchMessage(
+      { type: 'GET_VERSION' },
+      `${ORIGIN}/`,
+      ORIGIN,
+      'tab-1',
+      (msg) => { versionReply = msg; },
+    );
+    assert.equal(versionReply?.type, 'VERSION');
+    assert.equal(versionReply?.cacheName, 'scroll-shell-v1');
+    await harness.dispatchMessage({ type: 'PDF_PROCESSING_ACTIVE', active: true }, `${ORIGIN}/`, ORIGIN, 'tab-1');
+    await harness.dispatchFetch(`${ORIGIN}/assets/pin-59.png`);
+    await new Promise((r) => setTimeout(r, 30));
+    const rt = harness.stores.get('scroll-runtime-v1');
+    assert.equal(rt.has('/pdfjs/pdf.min.mjs'), true, 'pinned /pdfjs/ runtime asset must not be evicted while active');
+    assert.equal(rt.has('/assets/pin-0.png'), false, 'oldest non-pinned asset should be evicted instead');
+  }
+
+  console.log('SW_BEHAVIOR_TESTS_PASSED (11 suites)');
 }
 
 runTests().catch((err) => {

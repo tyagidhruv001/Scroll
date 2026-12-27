@@ -164,19 +164,18 @@ export function ensureWebPwa(): void {
         pwaStatus = { ...pwaStatus, registered: true, lastError: null };
         trackRegistration(reg);
         emitStatus();
-        if (navigator.serviceWorker.controller && typeof caches !== 'undefined') {
-          void caches
-            .keys()
-            .then((keys) => {
-              const latestShell = keys.filter((k) => k.startsWith('scroll-shell-')).pop();
-              if (latestShell && navigator.serviceWorker.controller) {
-                navigator.serviceWorker.controller.postMessage({
-                  type: 'CLIENT_VERSION',
-                  cacheName: latestShell,
-                });
-              }
-            })
-            .catch(() => undefined);
+        // Ask the controlling SW for its own stamped CACHE_NAME rather than guessing via caches.keys().pop().
+        if (navigator.serviceWorker.controller) {
+          const ctrl = navigator.serviceWorker.controller;
+          const onMsg = (ev: MessageEvent<unknown>) => {
+            const d = ev.data as { type?: string; cacheName?: string } | null;
+            if (d && d.type === 'VERSION' && typeof d.cacheName === 'string') {
+              navigator.serviceWorker.removeEventListener('message', onMsg);
+              ctrl.postMessage({ type: 'CLIENT_VERSION', cacheName: d.cacheName });
+            }
+          };
+          navigator.serviceWorker.addEventListener('message', onMsg);
+          ctrl.postMessage({ type: 'GET_VERSION' });
         }
       })
       .catch((err: unknown) => {

@@ -385,10 +385,14 @@ export async function runStreamingPdfExtraction(params: {
 
   let pdfDoc: StreamDocLike | null = null;
   let taskDestroyed = false;
+  let rangeAborted = false;
   let totalDocPages = 0;
 
   const teardown = () => {
-    abortRange();
+    if (!rangeAborted) {
+      rangeAborted = true;
+      abortRange();
+    }
     if (!taskDestroyed && typeof loadingTask.destroy === 'function') {
       taskDestroyed = true;
       void loadingTask.destroy().catch(() => undefined);
@@ -417,6 +421,9 @@ export async function runStreamingPdfExtraction(params: {
 
   const pushSlides = (batch: ReturnType<typeof reflow.pushPage>) => {
     for (const rawSlide of batch) {
+      if (signal?.aborted) {
+        throw new StreamAbortError('Conversion canceled.');
+      }
       if (slides.length >= maxSlides) {
         hitSlidesCap = true;
         markTruncated('slides', `Stopped at ${maxSlides}-slide limit.`);
@@ -544,6 +551,11 @@ export async function runStreamingPdfExtraction(params: {
         totalExtractedItems += bounded.inspectedItems;
         totalExtractedChars += bounded.inspectedChars;
 
+        if (signal?.aborted) {
+          teardown();
+          return { ok: false, canceled: true, reason: 'Conversion canceled.' };
+        }
+
         const rawPage = convertPdfJsTextContentToPage({
           pageIndex: pageNum - 1,
           pageWidth: viewport.width,
@@ -553,6 +565,11 @@ export async function runStreamingPdfExtraction(params: {
           maxTextItems: Math.min(maxTextItemsPerPage, remainingItems),
           maxPageChars: Math.min(maxCharsPerPage, remainingChars),
         });
+
+        if (signal?.aborted) {
+          teardown();
+          return { ok: false, canceled: true, reason: 'Conversion canceled.' };
+        }
 
         pushSlides(reflow.pushPage(rawPage));
 
@@ -658,7 +675,10 @@ export async function runStreamingPdfExtraction(params: {
     }
     return { ok: false, errorCode: 'PARSE_ERROR', reason: message };
   } finally {
-    abortRange();
+    if (!rangeAborted) {
+      rangeAborted = true;
+      abortRange();
+    }
     if (pdfDoc && typeof pdfDoc.cleanup === 'function') {
       await pdfDoc.cleanup().catch(() => undefined);
     }

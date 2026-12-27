@@ -217,4 +217,46 @@ describe('paginationEngine caching & anchor preservation', () => {
       computeDocumentVersion(a, { extractionVersion: 2 }),
     );
   });
+
+  it('invalidates computeDocumentVersion when structured block contents change with identical slide text and block count', () => {
+    const base = [
+      {
+        ...makeFeedItem('doc_tbl', 0, 0, 0, 'Summary'),
+        slide: {
+          ...makeFeedItem('doc_tbl', 0, 0, 0, 'Summary').slide,
+          blocks: [
+            {
+              type: 'table' as const,
+              id: 'b1',
+              sourcePage: 0,
+              blockIndex: 0,
+              sourceBlockIndex: 0,
+              rows: ['Latency | 42 ms'],
+              tableRows: [{ cells: ['Latency', '42 ms'] }],
+            },
+          ],
+        },
+      },
+    ];
+    const changed = [
+      {
+        ...base[0]!,
+        slide: {
+          ...base[0]!.slide,
+          blocks: [
+            {
+              type: 'table' as const,
+              id: 'b1',
+              sourcePage: 0,
+              blockIndex: 0,
+              sourceBlockIndex: 0,
+              rows: ['Latency | 18 ms'],
+              tableRows: [{ cells: ['Latency', '18 ms'] }],
+            },
+          ],
+        },
+      },
+    ];
+    expect(computeDocumentVersion(base)).not.toBe(computeDocumentVersion(changed));
+  });
 });

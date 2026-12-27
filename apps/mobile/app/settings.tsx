@@ -112,9 +112,20 @@ export default function SettingsScreen() {
 
   const handleApplyPwaUpdate = useCallback(() => {
     const sent = applyPendingPwaUpdate();
-    if (sent && typeof window !== 'undefined') {
-      setTimeout(() => window.location.reload(), 250);
+    if (!sent || typeof window === 'undefined') {
+      return;
     }
+    let reloaded = false;
+    const reloadOnce = () => {
+      if (reloaded) return;
+      reloaded = true;
+      window.location.reload();
+    };
+    const sw = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined;
+    if (sw && typeof sw.addEventListener === 'function') {
+      sw.addEventListener('controllerchange', reloadOnce, { once: true });
+    }
+    setTimeout(reloadOnce, 1500);
   }, []);
 
   const persistPatch = useCallback(async (patch: Partial<ReaderPrefs>) => {

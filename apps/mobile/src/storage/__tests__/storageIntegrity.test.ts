@@ -616,4 +616,67 @@ describe('F10-F13 IndexedDB integrity', () => {
     expect(fullDiag.statsCorrupt).toBe(false);
     expect(fullDiag.pendingDeletions).toBe(0);
   });
+
+  it('enforces fencing token & ownership check on publish and reconciles missing blobs without failing ready docs', async () => {
+    const mock = createFakeIndexedDb();
+    vi.stubGlobal('indexedDB', mock.fakeIdb);
+    vi.stubGlobal('navigator', {});
+
+    const { scrollRepository, stageAndPublishSlides } = await import('../repository.web');
+    const { tryWithDocumentImportLock } = await import('../../import/importLock.web');
+
+    // IDB lease fallback reports crossTabSafe: true and issues monotonic fencing tokens.
+    let firstToken = 0;
+    const lock1 = await tryWithDocumentImportLock('doc_fence', async (lease) => {
+      expect(lease.mechanism).toBe('idb-lease');
+      expect(lease.crossTabSafe).toBe(true);
+      expect(typeof lease.fencingToken).toBe('number');
+      firstToken = lease.fencingToken!;
+      expect(await lease.verifyStillHeld()).toBe(true);
+      return 'ok';
+    });
+    expect(lock1.acquired).toBe(true);
+
+    const doc = makeDoc({ id: 'doc_fence', status: 'parsing', slideCount: 0 });
+    await scrollRepository.upsertDocument(doc);
+
+    await expect(
+      stageAndPublishSlides({
+        documentId: doc.id,
+        slides: [makeSlide(doc.id, 0)],
+        generationId: 'gen_lost',
+        pageCount: 1,
+        verifyLockOwnership: async () => false,
+      }),
+    ).rejects.toThrow(/lock lease expired/i);
+
+    // Publish with higher fencing token 5, then verify older token 4 is rejected.
+    await stageAndPublishSlides({
+      documentId: doc.id,
+      slides: [makeSlide(doc.id, 0)],
+      generationId: 'gen_new',
+      pageCount: 1,
+      originalPdfAvailable: true,
+      lockFencingToken: Math.max(firstToken, 5),
+    });
+
+    await expect(
+      stageAndPublishSlides({
+        documentId: doc.id,
+        slides: [makeSlide(doc.id, 0)],
+        generationId: 'gen_stale',
+        pageCount: 1,
+        expectedPreviousGenerationId: 'gen_new',
+        lockFencingToken: 4,
+      }),
+    ).rejects.toThrow(/newer import lock holder/i);
+
+    // Blob store has NO blob for doc_fence, yet doc.originalPdfAvailable was true.
+    // Recovery must reconcile originalPdfAvailable -> false while keeping doc ready & readable!
+    await scrollRepository.recoverInterruptedImports('2026-12-27T13:00:00.000Z');
+    const reconciled = await scrollRepository.getDocument(doc.id);
+    expect(reconciled?.status).toBe('ready');
+    expect(reconciled?.originalPdfAvailable).toBe(false);
+    expect((await scrollRepository.getSlides(doc.id)).length).toBe(1);
+  });
 });

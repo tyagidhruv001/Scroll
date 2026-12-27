@@ -69,14 +69,14 @@ describe('Stage 2 Phase 1: generation IDs, cross-tab locks & worker protocol', (
     expect(await isDocumentImportLocked('doc_lock_test')).toBe(false);
 
     const retry = await tryWithDocumentImportLock('doc_lock_test', async () => 'ok');
-    expect(retry).toEqual({ acquired: true, value: 'ok' });
+    expect(retry).toMatchObject({ acquired: true, value: 'ok', lease: { mechanism: 'in-tab-only', crossTabSafe: false } });
 
     const rec = await tryWithRecoveryLock(async () => {
       const nestedRec = await tryWithRecoveryLock(async () => 2);
       expect(nestedRec.acquired).toBe(false);
       return 1;
     });
-    expect(rec).toEqual({ acquired: true, value: 1 });
+    expect(rec).toMatchObject({ acquired: true, value: 1, lease: { mechanism: 'in-tab-only', crossTabSafe: false } });
   });
 
   it('validates worker requests and responses with protocolVersion and Zod', () => {
@@ -270,5 +270,105 @@ describe('Stage 2 Phase 2: fallback limits, total items, styles cap & partial ti
       expect(res.truncationKind).toBe('timeout');
       expect(res.slides.map((s) => s.body).join(' ')).toContain('Saved from page one');
     }
+  });
+
+  it('aborts loadingTask and range transport when canceled during PDF load', async () => {
+    const controller = new AbortController();
+    const destroy = vi.fn(async () => undefined);
+    const abortRange = vi.fn();
+
+    const run = runStreamingPdfExtraction({
+      documentId: 'doc_cancel_load',
+      loadingTask: {
+        promise: new Promise(() => undefined),
+        destroy,
+      },
+      abortRange,
+      maxPages: 5,
+      maxTextItemsPerPage: 100,
+      maxExtractedChars: 10_000,
+      maxSlides: 100,
+      renderTimeoutMs: 5_000,
+      totalProcessingTimeoutMs: 10_000,
+      signal: controller.signal,
+    });
+
+    controller.abort();
+    const res = await run;
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.canceled).toBe(true);
+    expect(abortRange).toHaveBeenCalledTimes(1);
+    expect(destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes an Error reason to reader.cancel and cleans up when canceled during streamTextContent', async () => {
+    const controller = new AbortController();
+    const cancelSpy = vi.fn(async (_reason?: unknown) => undefined);
+    const cleanupSpy = vi.fn(() => true);
+    const streamingPage: StreamPageLike = {
+      getViewport: () => ({ width: 600, height: 800, transform: [1, 0, 0, -1, 0, 800] }),
+      streamTextContent: () => ({
+        getReader: () => ({
+          read: () => new Promise(() => undefined),
+          cancel: cancelSpy,
+        }),
+      }),
+      getTextContent: async () => ({ items: [] }),
+      cleanup: cleanupSpy,
+    };
+
+    const run = runStreamingPdfExtraction({
+      documentId: 'doc_cancel_stream',
+      loadingTask: {
+        promise: Promise.resolve({ numPages: 1, getPage: async () => streamingPage }),
+        destroy: async () => undefined,
+      },
+      abortRange: () => undefined,
+      maxPages: 5,
+      maxTextItemsPerPage: 100,
+      maxExtractedChars: 10_000,
+      maxSlides: 100,
+      renderTimeoutMs: 5_000,
+      totalProcessingTimeoutMs: 10_000,
+      signal: controller.signal,
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    controller.abort();
+    const res = await run;
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.canceled).toBe(true);
+    expect(cancelSpy).toHaveBeenCalled();
+    expect(cancelSpy.mock.calls[0]?.[0]).toBeInstanceOf(Error);
+    expect(cleanupSpy).toHaveBeenCalled();
+  });
+
+  it('cancels cleanly during slide serialization when signal aborts inside onProgress', async () => {
+    const controller = new AbortController();
+    const p1: StreamPageLike = {
+      getViewport: () => ({ width: 600, height: 800, transform: [1, 0, 0, -1, 0, 800] }),
+      getTextContent: async () => ({ items: [makeItem('Page one content', 40, 700)] }),
+      cleanup: () => true,
+    };
+    const res = await runStreamingPdfExtraction({
+      documentId: 'doc_cancel_mid',
+      loadingTask: {
+        promise: Promise.resolve({ numPages: 2, getPage: async () => p1 }),
+        destroy: async () => undefined,
+      },
+      abortRange: () => undefined,
+      maxPages: 5,
+      maxTextItemsPerPage: 100,
+      maxExtractedChars: 10_000,
+      maxSlides: 100,
+      renderTimeoutMs: 5_000,
+      totalProcessingTimeoutMs: 10_000,
+      signal: controller.signal,
+      onProgress: (page) => {
+        if (page === 1) controller.abort();
+      },
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.canceled).toBe(true);
   });
 });

@@ -2,12 +2,15 @@
 /**
  * Scroll Offline-First Service Worker (strictly same-origin).
  * - Atomic fail-closed install for REQUIRED_PRECACHE + stamped essential JS bundles.
- * - Separate bounded RUNTIME_CACHE_NAME for on-demand PDF.js runtime, fonts, and media.
+ * - Separate bounded RUNTIME_CACHE_NAME with actual byte accounting and true LRU eviction.
  * - Safe update transitions: retains active/previous shell caches while clients execute old JS.
+ * - Protects /pdfjs/ runtime entries while active PDF processing is reported.
  * - Never intercepts cross-origin requests, /api/*, or .pdf files.
  */
 const CACHE_NAME = 'scroll-shell-v1';
 const RUNTIME_CACHE_NAME = 'scroll-runtime-v1';
+const RUNTIME_META_CACHE_NAME = 'scroll-runtime-meta-v1';
+const RUNTIME_META_KEY = '/__scroll_runtime_meta__';
 const SHELL_CACHE_PREFIX = 'scroll-shell-';
 const MAX_RUNTIME_ENTRIES = 60;
 const MAX_RUNTIME_BYTES = 16 * 1024 * 1024;
@@ -23,6 +26,29 @@ const OPTIONAL_PRECACHE = [
 ];
 
 const clientVersions = new Map();
+const runtimeMeta = new Map();
+let runtimeMetaLoaded = false;
+let accessTick = 0;
+let pdfProcessingActive = false;
+
+function nextAccessTick() {
+  accessTick += 1;
+  return Date.now() * 1000 + (accessTick % 1000);
+}
+
+function normalizeCacheKey(req) {
+  const raw = typeof req === 'string' ? req : req && req.url ? req.url : '';
+  try {
+    const u = new URL(raw, self.location.origin);
+    return u.pathname + u.search;
+  } catch {
+    return raw;
+  }
+}
+
+function isPdfJsRuntimeKey(key) {
+  return typeof key === 'string' && key.startsWith('/pdfjs/');
+}
 
 function hasNoStoreHeader(response) {
   const cc = response.headers ? response.headers.get('cache-control') || '' : '';
@@ -109,56 +135,203 @@ function offlineFallbackResponse() {
   });
 }
 
-function estimateResponseBytes(response) {
+function parseContentLength(response) {
+  const lenHeader = response && response.headers ? response.headers.get('content-length') : null;
+  if (!lenHeader) {
+    return null;
+  }
+  const parsed = parseInt(lenHeader, 10);
+  if (Number.isFinite(parsed) && parsed >= 0) {
+    return parsed;
+  }
+  return null;
+}
+
+function measureResponseBytes(response) {
   if (!response) {
-    return 0;
+    return Promise.resolve(0);
   }
-  const lenHeader = response.headers ? response.headers.get('content-length') : null;
-  if (lenHeader) {
-    const parsed = parseInt(lenHeader, 10);
-    if (Number.isFinite(parsed) && parsed >= 0) {
-      return parsed;
+  const headerBytes = parseContentLength(response);
+  if (headerBytes !== null) {
+    return Promise.resolve(headerBytes);
+  }
+  // No Content-Length: measure actual payload bytes safely with a hard ceiling.
+  try {
+    const copy = typeof response.clone === 'function' ? response.clone() : response;
+    if (copy.body && typeof copy.body.getReader === 'function') {
+      const reader = copy.body.getReader();
+      let total = 0;
+      const readNext = () =>
+        reader.read().then(({ value, done }) => {
+          if (done) {
+            return total;
+          }
+          total += value && typeof value.byteLength === 'number' ? value.byteLength : 0;
+          if (total > MAX_RUNTIME_BYTES) {
+            return Promise.resolve()
+              .then(() => reader.cancel())
+              .catch(() => undefined)
+              .then(() => total);
+          }
+          return readNext();
+        });
+      return readNext().catch(() => 0);
     }
+    if (typeof copy.arrayBuffer === 'function') {
+      return copy.arrayBuffer().then(
+        (buf) => (buf && typeof buf.byteLength === 'number' ? buf.byteLength : 0),
+        () => 0,
+      );
+    }
+    if (typeof copy.text === 'function') {
+      return copy.text().then(
+        (str) => (typeof str === 'string' ? str.length : 0),
+        () => 0,
+      );
+    }
+  } catch {
+    return Promise.resolve(0);
   }
-  return 0;
+  return Promise.resolve(0);
+}
+
+function loadRuntimeMeta() {
+  if (runtimeMetaLoaded) {
+    return Promise.resolve();
+  }
+  runtimeMetaLoaded = true;
+  if (typeof caches === 'undefined' || typeof caches.open !== 'function') {
+    return Promise.resolve();
+  }
+  return caches
+    .open(RUNTIME_META_CACHE_NAME)
+    .then((metaCache) => metaCache.match(RUNTIME_META_KEY))
+    .then((res) => (res && typeof res.text === 'function' ? res.text() : null))
+    .then((raw) => {
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return;
+      Object.keys(parsed).forEach((key) => {
+        const entry = parsed[key];
+        if (
+          entry &&
+          typeof entry.bytes === 'number' &&
+          Number.isFinite(entry.bytes) &&
+          typeof entry.lastAccess === 'number'
+        ) {
+          if (!runtimeMeta.has(key)) {
+            runtimeMeta.set(key, { bytes: entry.bytes, lastAccess: entry.lastAccess });
+          }
+        }
+      });
+    })
+    .catch(() => undefined);
+}
+
+function persistRuntimeMeta() {
+  if (typeof caches === 'undefined' || typeof caches.open !== 'function') {
+    return Promise.resolve();
+  }
+  const obj = {};
+  runtimeMeta.forEach((val, key) => {
+    obj[key] = val;
+  });
+  return caches
+    .open(RUNTIME_META_CACHE_NAME)
+    .then((metaCache) =>
+      metaCache.put(
+        RUNTIME_META_KEY,
+        new Response(JSON.stringify(obj), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+    )
+    .catch(() => undefined);
+}
+
+function touchRuntimeEntry(req, knownBytes) {
+  const key = normalizeCacheKey(req);
+  const existing = runtimeMeta.get(key);
+  const bytes =
+    typeof knownBytes === 'number' && Number.isFinite(knownBytes)
+      ? knownBytes
+      : existing
+        ? existing.bytes
+        : 0;
+  runtimeMeta.set(key, { bytes, lastAccess: nextAccessTick() });
 }
 
 function trimRuntimeCache(cache) {
   if (!cache || typeof cache.keys !== 'function' || typeof cache.delete !== 'function') {
     return Promise.resolve();
   }
-  return cache
-    .keys()
+  return loadRuntimeMeta()
+    .then(() => cache.keys())
     .then((requests) => {
       if (!requests || requests.length === 0) {
-        return undefined;
+        runtimeMeta.clear();
+        return persistRuntimeMeta();
       }
       return Promise.all(
-        requests.map((req) =>
-          cache.match(req).then(
-            (res) => ({ req, bytes: estimateResponseBytes(res) }),
-            () => ({ req, bytes: 0 }),
-          ),
-        ),
+        requests.map((req, idx) => {
+          const key = normalizeCacheKey(req);
+          const meta = runtimeMeta.get(key);
+          if (meta && meta.bytes > 0) {
+            return Promise.resolve({ req, key, bytes: meta.bytes, lastAccess: meta.lastAccess });
+          }
+          return cache.match(req).then(
+            (res) =>
+              measureResponseBytes(res).then((bytes) => {
+                // Unknown legacy entries default to insertion index (< Date.now()*1000) so newly
+                // accessed/inserted entries are never mistakenly evicted ahead of older unindexed ones.
+                const tick = meta ? meta.lastAccess : idx;
+                runtimeMeta.set(key, { bytes, lastAccess: tick });
+                return { req, key, bytes, lastAccess: tick };
+              }),
+            () => ({ req, key, bytes: 0, lastAccess: meta ? meta.lastAccess : 0 }),
+          );
+        }),
       ).then((entries) => {
+        const liveKeys = new Set(entries.map((e) => e.key));
+        Array.from(runtimeMeta.keys()).forEach((k) => {
+          if (!liveKeys.has(k)) {
+            runtimeMeta.delete(k);
+          }
+        });
+
         let totalBytes = 0;
         for (let i = 0; i < entries.length; i += 1) {
           totalBytes += entries[i].bytes;
         }
+
+        // True LRU order (oldest lastAccess evicted first); protect /pdfjs/ assets while active.
+        const sorted = entries.slice().sort((a, b) => {
+          const aPinned = pdfProcessingActive && isPdfJsRuntimeKey(a.key) ? 1 : 0;
+          const bPinned = pdfProcessingActive && isPdfJsRuntimeKey(b.key) ? 1 : 0;
+          if (aPinned !== bPinned) {
+            return aPinned - bPinned;
+          }
+          return a.lastAccess - b.lastAccess;
+        });
+
         const deletions = [];
-        let remainingCount = entries.length;
-        let idx = 0;
-        while (
-          idx < entries.length &&
-          (remainingCount > MAX_RUNTIME_ENTRIES || totalBytes > MAX_RUNTIME_BYTES)
-        ) {
-          const victim = entries[idx];
-          idx += 1;
+        let remainingCount = sorted.length;
+        for (let i = 0; i < sorted.length; i += 1) {
+          if (remainingCount <= MAX_RUNTIME_ENTRIES && totalBytes <= MAX_RUNTIME_BYTES) {
+            break;
+          }
+          const victim = sorted[i];
+          if (pdfProcessingActive && isPdfJsRuntimeKey(victim.key)) {
+            continue;
+          }
           remainingCount -= 1;
           totalBytes = Math.max(0, totalBytes - victim.bytes);
+          runtimeMeta.delete(victim.key);
           deletions.push(cache.delete(victim.req).catch(() => false));
         }
-        return Promise.all(deletions);
+
+        return Promise.all(deletions).then(() => persistRuntimeMeta());
       });
     })
     .catch(() => undefined);
@@ -176,7 +349,6 @@ function cleanupObsoleteShellCaches() {
     const shellKeys = keys.filter((key) => key.startsWith(SHELL_CACHE_PREFIX));
     const retained = new Set([CACHE_NAME]);
 
-    // Prune closed client entries.
     const liveIds = new Set();
     let hasUntrackedOtherClient = false;
     for (let i = 0; i < activeClients.length; i += 1) {
@@ -199,8 +371,6 @@ function cleanupObsoleteShellCaches() {
       }
     });
 
-    // If an older tab has not yet reported its version, retain the prior shell cache
-    // so lazy-loaded chunks keep resolving until that tab reloads or closes.
     if (hasUntrackedOtherClient) {
       const olderShells = shellKeys.filter((k) => k !== CACHE_NAME);
       if (olderShells.length > 0) {
@@ -262,6 +432,16 @@ self.addEventListener('message', (event) => {
   }
   if (event.data.type === 'SKIP_WAITING') {
     self.skipWaiting();
+    return;
+  }
+  if (event.data.type === 'GET_VERSION') {
+    if (event.source && typeof event.source.postMessage === 'function') {
+      event.source.postMessage({ type: 'VERSION', cacheName: CACHE_NAME });
+    }
+    return;
+  }
+  if (event.data.type === 'PDF_PROCESSING_ACTIVE') {
+    pdfProcessingActive = Boolean(event.data.active);
     return;
   }
   if (event.data.type === 'CLIENT_VERSION') {
@@ -341,23 +521,33 @@ self.addEventListener('fetch', (event) => {
           return caches.open(RUNTIME_CACHE_NAME).then((runtimeCache) =>
             runtimeCache.match(request).then((runtimeHit) => {
               if (runtimeHit) {
+                void loadRuntimeMeta()
+                  .then(() => {
+                    touchRuntimeEntry(request);
+                    return persistRuntimeMeta();
+                  })
+                  .catch(() => undefined);
                 return runtimeHit;
               }
               return fetch(request).then((response) => {
                 if (isCacheableResponse(response)) {
-                  const entryBytes = estimateResponseBytes(response);
-                  const skipOversizedRuntime =
-                    targetCacheName === RUNTIME_CACHE_NAME && entryBytes > MAX_RUNTIME_BYTES;
-                  if (!skipOversizedRuntime) {
-                    const destCache = targetCacheName === CACHE_NAME ? shellCache : runtimeCache;
-                    void destCache
-                      .put(request, response.clone())
-                      .then(() =>
-                        targetCacheName === RUNTIME_CACHE_NAME
-                          ? trimRuntimeCache(runtimeCache)
-                          : undefined,
-                      )
+                  const destCache = targetCacheName === CACHE_NAME ? shellCache : runtimeCache;
+                  if (targetCacheName === RUNTIME_CACHE_NAME) {
+                    const cacheCopy = response.clone();
+                    void loadRuntimeMeta()
+                      .then(() => measureResponseBytes(response))
+                      .then((entryBytes) => {
+                        if (entryBytes > MAX_RUNTIME_BYTES) {
+                          return undefined;
+                        }
+                        return destCache.put(request, cacheCopy).then(() => {
+                          touchRuntimeEntry(request, entryBytes);
+                          return trimRuntimeCache(runtimeCache);
+                        });
+                      })
                       .catch(() => undefined);
+                  } else {
+                    void destCache.put(request, response.clone()).catch(() => undefined);
                   }
                 }
                 return response;

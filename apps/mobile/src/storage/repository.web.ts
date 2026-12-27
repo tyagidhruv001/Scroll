@@ -53,6 +53,7 @@ const CLEANUP_BATCH_SIZE = 100;
 
 interface StoredDocumentRecord extends DocumentMeta {
   activeGeneration?: number;
+  lastLockFencingToken?: number;
 }
 
 interface StoredSlideRecord {
@@ -307,7 +308,7 @@ function filterActiveSlides(
 }
 
 function stripInternalDocFields(doc: StoredDocumentRecord): DocumentMeta {
-  const { activeGeneration: _gen, ...meta } = doc;
+  const { activeGeneration: _gen, lastLockFencingToken: _tok, ...meta } = doc;
   return meta;
 }
 
@@ -340,6 +341,8 @@ export async function stageAndPublishSlides(params: {
   truncationReason?: string;
   originalPdfAvailable?: boolean;
   expectedPreviousGenerationId?: string;
+  lockFencingToken?: number;
+  verifyLockOwnership?: () => Promise<boolean>;
   job?: ImportJob;
   chunkSize?: number;
   nowIso?: string;
@@ -353,6 +356,8 @@ export async function stageAndPublishSlides(params: {
     truncationReason,
     originalPdfAvailable,
     expectedPreviousGenerationId,
+    lockFencingToken,
+    verifyLockOwnership,
     job,
     chunkSize = SLIDE_WRITE_CHUNK_SIZE,
     nowIso = new Date().toISOString(),
@@ -387,6 +392,10 @@ export async function stageAndPublishSlides(params: {
       }
     }
 
+    if (verifyLockOwnership && !(await verifyLockOwnership())) {
+      throw new Error('Import lock lease expired or was superseded by another tab before publication.');
+    }
+
     const pubTx = db.transaction(['documents', 'import_jobs', 'slides'], 'readwrite');
     const docStore = pubTx.objectStore('documents');
     const jobStore = pubTx.objectStore('import_jobs');
@@ -405,6 +414,13 @@ export async function stageAndPublishSlides(params: {
     ) {
       throw new Error('A newer slide generation was already published for this document.');
     }
+    if (
+      lockFencingToken !== undefined &&
+      doc.lastLockFencingToken !== undefined &&
+      lockFencingToken < doc.lastLockFencingToken
+    ) {
+      throw new Error('A newer import lock holder already published for this document.');
+    }
 
     const docSlides = await reqToPromise<StoredSlideRecord[]>(
       slideStore.index('by_document').getAll(documentId),
@@ -420,6 +436,10 @@ export async function stageAndPublishSlides(params: {
       ...doc,
       activeGeneration: undefined,
       activeGenerationId: generationId,
+      lastLockFencingToken:
+        lockFencingToken !== undefined
+          ? Math.max(doc.lastLockFencingToken ?? 0, lockFencingToken)
+          : doc.lastLockFencingToken,
       contentRevision: (doc.contentRevision ?? 0) + 1,
       extractionVersion: SLIDE_EXTRACTION_VERSION,
       layoutVersion: SLIDE_LAYOUT_VERSION,
@@ -578,6 +598,7 @@ export const scrollRepository: ScrollRepository = {
     const next: StoredDocumentRecord = {
       ...valid,
       activeGeneration: existing?.activeGeneration,
+      lastLockFencingToken: existing?.lastLockFencingToken,
       activeGenerationId: valid.activeGenerationId ?? existing?.activeGenerationId,
       contentRevision: valid.contentRevision ?? existing?.contentRevision,
     };
@@ -931,12 +952,29 @@ export const scrollRepository: ScrollRepository = {
 
       const blobList = await listPdfBlobIdsDetailed();
       if (blobList.ok) {
+        const blobIdSet = new Set(blobList.ids);
         for (const blobId of blobList.ids) {
           if (!knownDocIds.has(blobId) && !(await isDocumentImportLocked(blobId))) {
             const del = await deletePdfBlobDetailed(blobId);
             if (!del.ok) {
               recordCleanupError(`orphan blob delete (${blobId}): ${del.reason}`);
             }
+          }
+        }
+        // Reconcile originalPdfAvailable flag against real blob store contents while keeping
+        // converted ready documents readable even when the original PDF blob is missing.
+        for (const doc of allDocs) {
+          if (doc.deletedAt || doc.status !== 'ready') continue;
+          if (await isDocumentImportLocked(doc.id)) continue;
+          const hasBlob = blobIdSet.has(doc.id);
+          if (doc.originalPdfAvailable !== hasBlob) {
+            const recTx = db.transaction('documents', 'readwrite');
+            const recStore = recTx.objectStore('documents');
+            const fresh = await reqToPromise<StoredDocumentRecord | undefined>(recStore.get(doc.id));
+            if (fresh && !fresh.deletedAt && fresh.status === 'ready') {
+              recStore.put({ ...fresh, originalPdfAvailable: hasBlob });
+            }
+            await txDone(recTx);
           }
         }
       } else {

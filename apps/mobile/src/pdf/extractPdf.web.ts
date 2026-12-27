@@ -30,6 +30,18 @@ interface QueuedJob {
   cancelled: boolean;
 }
 
+
+function notifySwPdfProcessing(active: boolean): void {
+  if (typeof navigator === 'undefined' || !navigator.serviceWorker?.controller) {
+    return;
+  }
+  try {
+    navigator.serviceWorker.controller.postMessage({ type: 'PDF_PROCESSING_ACTIVE', active });
+  } catch {
+    // Non-critical hint for runtime cache eviction protection.
+  }
+}
+
 const jobQueue: QueuedJob[] = [];
 let activeWorkerCount = 0;
 
@@ -63,14 +75,17 @@ function pumpQueue(): void {
       continue;
     }
     activeWorkerCount += 1;
+    if (activeWorkerCount === 1) notifySwPdfProcessing(true);
     void runInWorker(next.jobId, next.options).then(
       (result) => {
         activeWorkerCount = Math.max(0, activeWorkerCount - 1);
+        if (activeWorkerCount === 0) notifySwPdfProcessing(false);
         next.resolve(result);
         pumpQueue();
       },
       (err: unknown) => {
         activeWorkerCount = Math.max(0, activeWorkerCount - 1);
+        if (activeWorkerCount === 0) notifySwPdfProcessing(false);
         next.resolve({
           ok: false,
           reason: err instanceof Error ? err.message : 'PDF processing worker failed.',

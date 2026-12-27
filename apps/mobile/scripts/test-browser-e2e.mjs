@@ -701,7 +701,7 @@ async function runSuite3WorkerCorpusAndProtocol(cdp, origin, externalRequests) {
       .readdirSync(CORPUS_DIR)
       .filter((f) => f.endsWith('.pdf'))
       .sort();
-    assert.equal(fixtureNames.length, 17, `Expected 17 fixtures, found ${fixtureNames.length}`);
+    assert.equal(fixtureNames.length, 24, `Expected 24 fixtures, found ${fixtureNames.length}`);
 
     const externalBefore = externalRequests.length;
     const results = await page.evaluate(`(async () => {
@@ -747,6 +747,15 @@ async function runSuite3WorkerCorpusAndProtocol(cdp, origin, externalRequests) {
                 : null,
               hasFooter: fullText.includes('Scroll Synthetic Textbook'),
               hasPage201: fullText.includes('page 201 of 220'),
+              blocksMissingMeta: Array.isArray(msg.slides)
+                ? msg.slides.reduce((acc, s) => acc + (Array.isArray(s.blocks)
+                    ? s.blocks.filter((b) => !b.id || typeof b.sourcePage !== 'number' || typeof b.sourceBlockIndex !== 'number').length
+                    : 0), 0)
+                : 0,
+              hasArabic: fullText.includes('مرحبا') || fullText.includes('ابحرم'),
+              hasHindi: fullText.includes('नमस्ते'),
+              hasCjk: fullText.includes('日本語'),
+              hasMathUnicode: fullText.includes('∑'),
               durationMs: Math.round(performance.now() - started),
             });
           };
@@ -881,6 +890,25 @@ async function runSuite3WorkerCorpusAndProtocol(cdp, origin, externalRequests) {
     assert.equal(byName.get('17-large-220-pages.pdf')?.truncationKind, 'pages');
     assert.equal(byName.get('17-large-220-pages.pdf')?.pageCount, 220);
     assert.equal(byName.get('17-large-220-pages.pdf')?.hasPage201, false, 'pages beyond maxPages 200 must not be extracted');
+    assert.equal(byName.get('18-scanned-image-only.pdf')?.type, 'ERROR');
+    assert.equal(byName.get('18-scanned-image-only.pdf')?.code, 'NO_TEXT');
+    assert.equal(byName.get('19-image-heavy-captions.pdf')?.type, 'COMPLETE');
+    assert.equal(byName.get('20-complex-merged-table.pdf')?.type, 'COMPLETE');
+    assert.equal(byName.get('21-footnotes-and-references.pdf')?.type, 'COMPLETE');
+    assert.equal(byName.get('22-mixed-layout-multi-band.pdf')?.type, 'COMPLETE');
+    assert.equal(byName.get('23-unicode-multilingual-cmap.pdf')?.type, 'COMPLETE');
+    assert.equal(byName.get('23-unicode-multilingual-cmap.pdf')?.hasArabic, true, 'must extract Arabic RTL via ToUnicode CMap');
+    assert.equal(byName.get('23-unicode-multilingual-cmap.pdf')?.hasHindi, true, 'must extract Devanagari Hindi via ToUnicode CMap');
+    assert.equal(byName.get('23-unicode-multilingual-cmap.pdf')?.hasCjk, true, 'must extract CJK via ToUnicode CMap');
+    assert.equal(byName.get('23-unicode-multilingual-cmap.pdf')?.hasMathUnicode, true, 'must extract Unicode math via ToUnicode CMap');
+    assert.equal(byName.get('24-large-images-multipage.pdf')?.type, 'COMPLETE');
+    assert.equal(byName.get('24-large-images-multipage.pdf')?.pageCount, 20);
+    assert.ok((byName.get('24-large-images-multipage.pdf')?.slideCount ?? 0) >= 2, '20-page unique doc should span multiple slides');
+    for (const row of results.rows) {
+      if (row.type === 'COMPLETE') {
+        assert.equal(row.blocksMissingMeta, 0, `Fixture ${row.name} had blocks missing source traceability metadata`);
+      }
+    }
     assert.equal(results.floodCapped.type, 'COMPLETE');
     assert.equal(results.floodCapped.truncated, true);
     assert.equal(results.floodCapped.truncationKind, 'text-items');
@@ -1160,7 +1188,7 @@ async function main() {
       origin,
       externalRequests,
     );
-    console.log('PASS Suite 3: Real PDF.js Worker (17 fixtures), malformed request & cancel');
+    console.log('PASS Suite 3: Real PDF.js Worker (24 fixtures), source meta, malformed request & cancel');
 
     report.suites.appViewerAndPwaOffline = await runSuite4To6FullAppViewerAndPwa(
       browser.cdp,

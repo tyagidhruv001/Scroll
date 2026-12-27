@@ -86,3 +86,39 @@ jobs:
           path: apps/mobile/dist/
           if-no-files-found: error
           retention-days: 7
+
+  e2e-browser:
+    name: Browser E2E & PDF Corpus (Chrome)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.2'
+
+      - name: Download exported web bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: mobile-web-dist
+          path: apps/mobile/dist/
+
+      - name: Generate deterministic PDF regression corpus
+        run: node apps/mobile/scripts/generate-pdf-corpus.mjs
+
+      - name: Run headless Chromium E2E suite
+        shell: bash
+        run: |
+          CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
+          if [ -z "$CHROME_BIN" ]; then
+            echo "No Chromium/Chrome binary found on runner." >&2
+            exit 1
+          fi
+          CHROME_PATH="$CHROME_BIN" node apps/mobile/scripts/test-browser-e2e.mjs

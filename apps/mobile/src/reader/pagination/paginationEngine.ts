@@ -72,18 +72,49 @@ export function getPaginationCacheStats(): PaginationCacheStats {
   return defaultCache.getStats();
 }
 
-function fnv1aUpdate(hash: number, str: string): number {
-  let h = hash >>> 0;
+function digestUpdate(state: { h1: number; h2: number }, str: string): void {
+  let h1 = state.h1 >>> 0;
+  let h2 = state.h2 >>> 0;
   for (let i = 0; i < str.length; i += 1) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
+    const code = str.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= code + ((i + 1) & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+    h2 = ((h2 << 13) | (h2 >>> 19)) >>> 0;
   }
-  return h;
+  state.h1 = h1;
+  state.h2 = h2;
+}
+
+function canonicalStringifyValue(value: unknown): string {
+  if (value === null || value === undefined) {
+    return String(value);
+  }
+  if (typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return '[' + value.map(canonicalStringifyValue).join(',') + ']';
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  const parts: string[] = [];
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i]!;
+    if (obj[k] !== undefined) {
+      parts.push(JSON.stringify(k) + ':' + canonicalStringifyValue(obj[k]));
+    }
+  }
+  return '{' + parts.join(',') + '}';
 }
 
 /**
- * Computes a collision-resistant revision + content fingerprint (FNV-1a across every slide's
- * ID, text, block count, anchors, and schema versions, plus explicit DocumentRevision metadata).
+ * Builds a pagination cache version tag keyed primarily by persisted DocumentRevision
+ * (contentRevision, extractionVersion, layoutVersion), paired with a fast 64-bit dual-lane
+ * non-cryptographic content digest over the complete canonical slide + structured block data
+ * so edits to table cells, list items, equations, or bounds always invalidate cached layouts.
+ * Note: This digest is a cache-invalidation check, NOT a cryptographic collision-resistant hash.
  */
 export function computeDocumentVersion(
   items: readonly FeedSlideItem[],
@@ -93,22 +124,15 @@ export function computeDocumentVersion(
   if (items.length === 0) {
     return `0:${revTag}:empty`;
   }
-  let hash = 0x811c9dc5;
+  const state = { h1: 0x811c9dc5, h2: 0x9e3779b9 };
   for (let i = 0; i < items.length; i += 1) {
     const s = items[i]!.slide;
-    hash = fnv1aUpdate(hash, s.id);
-    hash = fnv1aUpdate(hash, '|');
-    hash = fnv1aUpdate(hash, s.heading ?? '');
-    hash = fnv1aUpdate(hash, '|');
-    hash = fnv1aUpdate(hash, s.body ?? s.summary ?? '');
-    hash = fnv1aUpdate(hash, '|');
-    hash = fnv1aUpdate(
-      hash,
-      `${s.anchor.sourcePageIndex}:${s.anchor.blockOffset}:${s.blocks?.length ?? 0}:${s.extractionVersion ?? 0}:${s.layoutVersion ?? 0}`,
-    );
-    hash = fnv1aUpdate(hash, ';');
+    digestUpdate(state, canonicalStringifyValue(s));
+    digestUpdate(state, ';');
   }
-  return `${items.length}:${revTag}:${(hash >>> 0).toString(16)}`;
+  const h1Hex = (state.h1 >>> 0).toString(16).padStart(8, '0');
+  const h2Hex = (state.h2 >>> 0).toString(16).padStart(8, '0');
+  return `${items.length}:${revTag}:${h1Hex}${h2Hex}`;
 }
 
 export function buildAnchorFromDisplayItem(

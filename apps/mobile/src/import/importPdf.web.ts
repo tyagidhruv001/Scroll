@@ -19,7 +19,7 @@ import {
   deriveImportJobId,
   type ImportJob,
 } from '../storage/types';
-import { tryWithDocumentImportLock } from './importLock.web';
+import { tryWithDocumentImportLock, type ImportLockLease } from './importLock.web';
 import {
   buildImportedDocumentRecord,
   validateUntrustedPdfHeader,
@@ -48,10 +48,11 @@ async function runLockedImport(params: {
   docBase: DocumentMeta;
   existing: DocumentMeta | null;
   file: Blob;
+  lease: ImportLockLease;
   onProgress?: (progress: ExtractPdfProgress) => void;
   signal?: AbortSignal;
 }): Promise<ImportPdfResult> {
-  const { docBase, existing, file, onProgress, signal } = params;
+  const { docBase, existing, file, lease, onProgress, signal } = params;
   const startedAt = Date.now();
   const nowIso = new Date(startedAt).toISOString();
   const generationId = createGenerationId();
@@ -129,32 +130,38 @@ async function runLockedImport(params: {
     signal,
   });
 
+  const finalizeCanceled = async (cancelReason: string): Promise<ImportPdfResult> => {
+    terminalReached = true;
+    await progressChain;
+    const endIso = new Date().toISOString();
+    await scrollRepository.upsertImportJob({
+      ...job,
+      status: 'cancelled',
+      errorMessage: cancelReason,
+      error: { code: 'CANCELED', message: cancelReason },
+      updatedAt: endIso,
+    });
+    if (!existing) {
+      await scrollRepository.permanentlyDeleteDocument(docBase.id);
+    } else if (hasPreviousReady) {
+      await scrollRepository.upsertDocument({ ...existing, updatedAt: endIso });
+    } else {
+      await scrollRepository.upsertDocument({
+        ...parsingDoc,
+        status: 'error',
+        errorMessage: 'Import canceled — tap Retry to re-convert.',
+        updatedAt: endIso,
+      });
+    }
+    return { status: 'canceled' };
+  };
+
   if (!extracted.ok) {
     terminalReached = true;
     await progressChain;
     const endIso = new Date().toISOString();
     if (extracted.canceled) {
-      await scrollRepository.upsertImportJob({
-        ...job,
-        status: 'cancelled',
-        errorMessage: extracted.reason,
-        error: { code: 'CANCELED', message: extracted.reason },
-        updatedAt: endIso,
-      });
-      // Only remove brand-new document records while we hold the exclusive document lock.
-      if (!existing) {
-        await scrollRepository.permanentlyDeleteDocument(docBase.id);
-      } else if (hasPreviousReady) {
-        await scrollRepository.upsertDocument({ ...existing, updatedAt: endIso });
-      } else {
-        await scrollRepository.upsertDocument({
-          ...parsingDoc,
-          status: 'error',
-          errorMessage: 'Import canceled — tap Retry to re-convert.',
-          updatedAt: endIso,
-        });
-      }
-      return { status: 'canceled' };
+      return finalizeCanceled(extracted.reason);
     }
 
     const reason = extracted.reason.slice(0, 500);
@@ -178,8 +185,16 @@ async function runLockedImport(params: {
     return { status: 'error', message: extracted.reason };
   }
 
+  if (signal?.aborted) {
+    return finalizeCanceled('Conversion canceled before caching PDF.');
+  }
+
   // Persist PDF blob best-effort (separate DB) with explicit typed failure reasons.
   const blobSave = await savePdfBlobDetailed(docBase.id, file);
+
+  if (signal?.aborted) {
+    return finalizeCanceled('Conversion canceled before publishing slides.');
+  }
   const blobNote = formatBlobCacheNote(blobSave);
 
   const persistingJob: ImportJob = {
@@ -204,6 +219,8 @@ async function runLockedImport(params: {
       truncationReason: extracted.truncationReason,
       originalPdfAvailable: blobSave.ok,
       expectedPreviousGenerationId,
+      lockFencingToken: lease.fencingToken,
+      verifyLockOwnership: lease.verifyStillHeld,
       job: persistingJob,
     });
     terminalReached = true;
@@ -306,7 +323,7 @@ export async function importPdfFile(
     byteSize: file.size,
   });
 
-  const lockResult = await tryWithDocumentImportLock(doc.id, async () => {
+  const lockResult = await tryWithDocumentImportLock(doc.id, async (lease) => {
     const existing = await scrollRepository.getDocument(doc.id);
     if (existing && existing.status === 'ready' && existing.slideCount > 0) {
       const existingBlob = await getPdfBlobDetailed(existing.id);
@@ -332,6 +349,7 @@ export async function importPdfFile(
       docBase: doc,
       existing,
       file,
+      lease,
       onProgress,
       signal,
     });
@@ -351,7 +369,7 @@ export async function retryWebDocumentImport(
   onProgress?: (progress: ExtractPdfProgress) => void,
   signal?: AbortSignal,
 ): Promise<ImportPdfResult | { status: 'missing_blob' }> {
-  const lockResult = await tryWithDocumentImportLock(doc.id, async () => {
+  const lockResult = await tryWithDocumentImportLock(doc.id, async (lease) => {
     const blobRead = await getPdfBlobDetailed(doc.id);
     if (!blobRead.ok) {
       return { status: 'error' as const, message: blobRead.message };
@@ -370,6 +388,7 @@ export async function retryWebDocumentImport(
       docBase: existing,
       existing,
       file: blobRead.blob,
+      lease,
       onProgress,
       signal,
     });
