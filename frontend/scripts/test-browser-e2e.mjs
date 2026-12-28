@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(SCRIPT_DIR, '../dist');
-const CORPUS_DIR = path.resolve(SCRIPT_DIR, '../../../fixtures/pdf-corpus');
+const CORPUS_DIR = path.resolve(SCRIPT_DIR, '../../fixtures/pdf-corpus');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',

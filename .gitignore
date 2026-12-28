@@ -18,11 +18,11 @@ web-build/
 expo-env.d.ts
 
 # Generated web worker bundle (regenerated via `build:pdf-worker` / `export:web`)
-apps/mobile/public/pdfjs/process-worker.mjs
+frontend/public/pdfjs/process-worker.mjs
 
 # CNG generated native directories (regenerated via `expo prebuild`)
-apps/mobile/android/
-apps/mobile/ios/
+frontend/android/
+frontend/ios/
 
 # Native binaries, databases & signing credentials
 *.apk
@@ -50,8 +50,8 @@ GoogleService-Info.plist
 
 # Gradle & native module build caches
 .gradle/
-apps/mobile/modules/*/android/build/
-apps/mobile/modules/*/android/.cxx/
+frontend/modules/*/android/build/
+frontend/modules/*/android/.cxx/
 
 # Cloudflare Wrangler
 .wrangler/

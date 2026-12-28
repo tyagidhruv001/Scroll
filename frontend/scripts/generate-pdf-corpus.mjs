@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
  * (PDF binaries are gitignored). Zero external dependencies.
  */
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-const outDir = path.resolve(scriptDir, '../../../fixtures/pdf-corpus');
+const outDir = path.resolve(scriptDir, '../../fixtures/pdf-corpus');
 
 function pdfEscape(str) {
   return str.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');

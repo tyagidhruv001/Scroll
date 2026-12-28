@@ -6,14 +6,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import esbuild from 'esbuild';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(scriptDir, '../../..');
+const repoRoot = path.resolve(scriptDir, '../..');
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scroll-bench-'));
 const outfile = path.join(tmpDir, 'bench-bundle.mjs');
 
 try {
   const entrySrc = `
-    export { reflowPagesToSlides, repaginateSlidesForViewport } from ${JSON.stringify(path.join(repoRoot, 'packages/reel-core/src/index.ts').replace(/\\/g, '/'))};
-    export { computeDocumentVersion, getPaginatedDisplayItems, clearPaginationCache, getPaginationCacheStats } from ${JSON.stringify(path.join(repoRoot, 'apps/mobile/src/reader/pagination/paginationEngine.ts').replace(/\\/g, '/'))};
+    export { reflowPagesToSlides, repaginateSlidesForViewport } from ${JSON.stringify(path.join(repoRoot, 'engines/reel-core/src/index.ts').replace(/\\/g, '/'))};
+    export { computeDocumentVersion, getPaginatedDisplayItems, clearPaginationCache, getPaginationCacheStats } from ${JSON.stringify(path.join(repoRoot, 'frontend/src/reader/pagination/paginationEngine.ts').replace(/\\/g, '/'))};
   `;
   await esbuild.build({
     stdin: { contents: entrySrc, resolveDir: repoRoot, loader: 'ts' },
