@@ -1,7 +1,11 @@
 import React, { memo } from 'react';
 import { Pressable, Text, View } from 'react-native';
+import { useSelector } from '@legendapp/state/react';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
+import { uiState$ } from '../../state/uiState';
+import { glassSurface } from '../../ui/glass';
 import { Icon } from '../../ui/Icon';
+import { resolveEffectiveDark } from '../../ui/themeUtils';
 
 export interface ReaderHeaderProps {
   isWideHeader: boolean;
@@ -22,7 +26,6 @@ export interface ReaderHeaderProps {
 export const ReaderHeader = memo(function ReaderHeader({
   isWideHeader,
   isDesktop,
-  activeSubtitle,
   activeTitle,
   counterText,
   activeIndex,
@@ -35,87 +38,66 @@ export const ReaderHeader = memo(function ReaderHeader({
   onAddPdf,
 }: ReaderHeaderProps) {
   const { theme } = useUnistyles();
+  const themeMode = useSelector(uiState$.themeMode);
+  const isDark = resolveEffectiveDark(themeMode);
 
   return (
-    <View style={[styles.header, isWideHeader && styles.headerWidePad]}>
-      <View style={styles.headerTop}>
-        <View style={styles.titleCluster}>
-          {onBack ? (
-            <Pressable
-              onPress={onBack}
-              style={({ hovered }) => [
-                styles.circleIconBtn,
-                hovered && styles.circleIconBtnHover,
-              ]}
-              hitSlop={6}
-              accessibilityLabel="Back"
-            >
-              <Icon name="back" size={16} color={theme.colors.text} />
-            </Pressable>
-          ) : (
-            <View style={styles.brandBadge}>
-              <Icon name="book" size={15} color={theme.colors.onPrimary} />
-            </View>
-          )}
-          <View style={styles.titleTextWrap}>
-            {isWideHeader ? (
-              <Text style={styles.subLabel} numberOfLines={1}>
-                {activeSubtitle}
-              </Text>
-            ) : null}
-            <Text style={styles.activeTitle} numberOfLines={1}>
-              {activeTitle}
-            </Text>
-          </View>
-        </View>
-
-        <View style={styles.headerRightBtns}>
+    <View style={[styles.header, isWideHeader && styles.headerWide, glassSurface(isDark, 'bar')]}>
+      <View style={styles.titleCluster}>
+        {onBack ? (
           <Pressable
-            onPress={onOpenJump}
+            onPress={onBack}
+            style={({ hovered }) => [styles.circleBtn, hovered && styles.btnHover]}
             hitSlop={6}
-            accessibilityLabel={`Slide ${activeIndex + 1} of ${slideCount}. Open chapters and slide jump`}
+            accessibilityLabel="Back to Library"
           >
-            <Text style={styles.counter}>{counterText}</Text>
+            <Icon name="back" size={16} color={theme.colors.text} />
           </Pressable>
-          <Pressable
-            onPress={onOpenSearch}
-            style={({ hovered }) => [
-              styles.circleIconBtn,
-              hovered && styles.circleIconBtnHover,
-            ]}
-            accessibilityLabel="Search slides and notes"
-          >
-            <Icon name="search" size={15} color={theme.colors.text} />
-          </Pressable>
-          {!isDesktop ? (
-            <Pressable
-              onPress={onToggleTheme}
-              style={({ hovered }) => [
-                styles.circleIconBtn,
-                hovered && styles.circleIconBtnHover,
-              ]}
-              accessibilityLabel={`Current theme: ${isDarkActive ? 'Dark' : 'Light'}. Switch to ${isDarkActive ? 'Light' : 'Dark'}`}
-            >
-              <Icon
-                name={isDarkActive ? 'moon' : 'sun'}
-                size={15}
-                color={theme.colors.text}
-              />
-            </Pressable>
-          ) : null}
-          {onAddPdf ? (
-            <Pressable
-              onPress={onAddPdf}
-              style={({ hovered }) => [
-                styles.circleIconBtn,
-                hovered && styles.circleIconBtnHover,
-              ]}
-              accessibilityLabel="Upload new PDF"
-            >
-              <Icon name="plus" size={15} color={theme.colors.text} />
-            </Pressable>
-          ) : null}
+        ) : null}
+        <View style={styles.titleWrap}>
+          <Text style={styles.activeTitle} numberOfLines={1}>
+            {activeTitle.replace(/\.pdf$/i, '')}
+          </Text>
         </View>
+      </View>
+
+      <View style={styles.rightBtns}>
+        <Pressable
+          onPress={onOpenJump}
+          style={({ hovered }) => [styles.counterPill, hovered && styles.btnHover]}
+          hitSlop={4}
+          accessibilityLabel={`Slide ${activeIndex + 1} of ${slideCount}. Open chapters and slide jump`}
+        >
+          <Text style={styles.counter}>{counterText}</Text>
+        </Pressable>
+
+        <Pressable
+          onPress={onOpenSearch}
+          style={({ hovered }) => [styles.circleBtn, hovered && styles.btnHover]}
+          accessibilityLabel="Search slides and notes"
+        >
+          <Icon name="search" size={15} color={theme.colors.text} />
+        </Pressable>
+
+        {!isDesktop ? (
+          <Pressable
+            onPress={onToggleTheme}
+            style={({ hovered }) => [styles.circleBtn, hovered && styles.btnHover]}
+            accessibilityLabel={`Current theme: ${isDarkActive ? 'Dark' : 'Light'}. Switch theme`}
+          >
+            <Icon name={isDarkActive ? 'sun' : 'moon'} size={15} color={theme.colors.text} />
+          </Pressable>
+        ) : null}
+
+        {onAddPdf && isWideHeader ? (
+          <Pressable
+            onPress={onAddPdf}
+            style={({ hovered }) => [styles.circleBtn, hovered && styles.btnHover]}
+            accessibilityLabel="Upload new PDF"
+          >
+            <Icon name="plus" size={15} color={theme.colors.text} />
+          </Pressable>
+        ) : null}
       </View>
     </View>
   );
@@ -123,73 +105,54 @@ export const ReaderHeader = memo(function ReaderHeader({
 
 const styles = StyleSheet.create((theme) => ({
   header: {
-    paddingHorizontal: 12,
-    paddingTop: 6,
-    paddingBottom: 6,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    backgroundColor: theme.colors.glassHeader,
     borderBottomWidth: 1,
-    borderBottomColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.canvas,
-  },
-  headerWidePad: {
-    paddingHorizontal: 24,
-  },
-  headerTop: {
+    borderBottomColor: theme.colors.glassBorder,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 8,
+    gap: 10,
+    zIndex: 20,
+  },
+  headerWide: {
+    paddingHorizontal: 24,
+    paddingVertical: 12,
   },
   titleCluster: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
+    gap: 10,
     minWidth: 0,
   },
-  brandBadge: {
-    width: 28,
-    height: 28,
-    borderRadius: 6,
-    backgroundColor: theme.colors.primary,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  titleTextWrap: {
+  titleWrap: {
     flex: 1,
     minWidth: 0,
   },
-  subLabel: {
-    fontFamily: theme.fonts.body,
-    fontSize: 12,
-    lineHeight: 16,
-    fontWeight: '400',
-    color: theme.colors.textSecondary,
-  },
   activeTitle: {
     fontFamily: theme.fonts.body,
-    fontSize: 15,
+    fontSize: 16,
     lineHeight: 20,
     fontWeight: '600',
     color: theme.colors.text,
   },
-  headerRightBtns: {
+  rightBtns: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
+    flexShrink: 0,
   },
-  circleIconBtn: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
+  counterPill: {
+    height: 34,
+    paddingHorizontal: 10,
+    borderRadius: 9999,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surface,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.glassCard,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  circleIconBtnHover: {
-    backgroundColor: theme.colors.surfaceVariant,
-    borderColor: theme.colors.outline,
   },
   counter: {
     fontFamily: theme.fonts.mono,
@@ -198,6 +161,19 @@ const styles = StyleSheet.create((theme) => ({
     fontWeight: '500',
     color: theme.colors.textSecondary,
     fontVariant: ['tabular-nums'],
-    paddingRight: 2,
+  },
+  circleBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: 1,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.glassCard,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  btnHover: {
+    backgroundColor: theme.colors.glassCardStrong,
+    borderColor: theme.colors.glassBorderStrong,
   },
 }));

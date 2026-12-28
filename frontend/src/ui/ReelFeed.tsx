@@ -9,6 +9,7 @@ import { useRouter } from 'expo-router';
 import { useSelector } from '@legendapp/state/react';
 import { StyleSheet } from 'react-native-unistyles';
 import type { ReaderThemeMode, SlideNote } from '@scroll/contracts';
+import { ReaderAppearancePopover } from '../reader/components/ReaderAppearancePopover';
 import { ReaderHeader } from '../reader/components/ReaderHeader';
 import { ReaderNavigation } from '../reader/components/ReaderNavigation';
 import { ReaderProgress } from '../reader/components/ReaderProgress';
@@ -24,6 +25,7 @@ import {
 } from '../reader/pagination/paginationEngine';
 import type { SearchResultItem } from '../search/searchSlides';
 import { uiState$ } from '../state/uiState';
+import { patchReaderPrefs } from '../storage/prefsHelper';
 import { scrollRepository } from '../storage/repository';
 import type { FeedSlideItem } from '../storage/types';
 import { applyReaderThemeMode } from '../unistyles';
@@ -32,6 +34,7 @@ import { OriginalPdfPageModal } from './OriginalPdfPageModal';
 import { JumpSheet, NoteSheet, ToastBanner } from './ReaderSheets';
 import { ReelCard } from './ReelCard';
 import { SearchSheet } from './SearchSheet';
+import { resolveEffectiveDark } from './themeUtils';
 import { syncWebThemeSurface } from './webTheme';
 
 interface ReelFeedProps {
@@ -50,6 +53,7 @@ interface ReelFeedProps {
  * - `useReaderPagination`: viewport-measured LRU-cached repagination
  * - `useReaderProgress`: anchor tracking, stats, chapters, sidebar sync
  * - `useReaderNavigation`: smooth step/jump, keyboard shortcuts, sidebar actions
+ * - `ReaderAppearancePopover`: monochrome glass typography & surface controls
  */
 export function ReelFeed({
   items,
@@ -77,6 +81,7 @@ export function ReelFeed({
   const [jumpInitialTab, setJumpInitialTab] = useState<'chapters' | 'grid'>('chapters');
   const [pdfOpen, setPdfOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [typeOpen, setTypeOpen] = useState(false);
   const [allLibraryItems, setAllLibraryItems] = useState<FeedSlideItem[] | null>(null);
 
   const fontScale = useSelector(uiState$.fontScale);
@@ -86,6 +91,7 @@ export function ReelFeed({
   const themeMode = useSelector(uiState$.themeMode);
   const toastMessage = useSelector(uiState$.toastMessage);
   const savedRevision = useSelector(uiState$.savedRevision);
+  const isDarkActive = resolveEffectiveDark(themeMode);
 
   const listRef = useRef<FlatList<DisplaySlideItem>>(null);
   const activeIndexRef = useRef(activeIndex);
@@ -216,9 +222,9 @@ export function ReelFeed({
           return next;
         });
         uiState$.savedRevision.set((prev) => prev + 1);
-        showToast(active ? 'Marked insightful' : 'Removed like');
+        showToast(active ? 'Highlighted passage' : 'Removed highlight');
       } catch {
-        showToast('Could not update like');
+        showToast('Could not update highlight');
       }
     },
     [likedIds, resolveToggleTarget, showToast],
@@ -245,7 +251,7 @@ export function ReelFeed({
           return next;
         });
         uiState$.savedRevision.set((prev) => prev + 1);
-        showToast(active ? 'Saved slide' : 'Removed bookmark');
+        showToast(active ? 'Saved bookmark' : 'Removed bookmark');
       } catch {
         showToast('Could not save bookmark');
       }
@@ -268,13 +274,12 @@ export function ReelFeed({
 
   const handleToggleTheme = useCallback(async () => {
     const current = uiState$.themeMode.peek();
-    const next: ReaderThemeMode = current === 'dark' ? 'light' : 'dark';
+    const next: ReaderThemeMode = resolveEffectiveDark(current) ? 'light' : 'dark';
     uiState$.themeMode.set(next);
     applyReaderThemeMode(next);
     syncWebThemeSurface(next);
     try {
-      const prefs = await scrollRepository.getPrefs();
-      await scrollRepository.savePrefs({ ...prefs, themeMode: next });
+      await patchReaderPrefs({ themeMode: next });
     } catch {
       showToast('Could not persist theme');
     }
@@ -298,11 +303,13 @@ export function ReelFeed({
     jumpOpen,
     pdfOpen,
     searchOpen,
+    typeOpen,
     setNoteOpen,
     setJumpOpen,
     setJumpInitialTab,
     setPdfOpen,
     setSearchOpen,
+    setTypeOpen,
     onToggleLike: (d) => void handleToggleLike(d),
     onToggleBookmark: (d) => void handleToggleBookmark(d),
   });
@@ -312,7 +319,6 @@ export function ReelFeed({
       ? mappedInitialIndex
       : undefined;
 
-  // Deterministic initial web scroll (avoids blank frames when pairing initialScrollIndex > 0 with windowSize).
   useEffect(() => {
     if (Platform.OS !== 'web' || didInitialWebScrollRef.current) return;
     if (viewportHeight <= 0 || viewportWidth <= 0 || displayItems.length === 0) return;
@@ -331,7 +337,6 @@ export function ReelFeed({
     });
   }, [cacheKey, displayItems, safeInitial, viewportHeight, viewportWidth]);
 
-  // Preserve reading position by source anchor across resize / fontScale / density repaginations.
   useEffect(() => {
     if (!cacheKey || displayItems.length === 0 || viewportHeight <= 0) return;
     if (lastCacheKeyRef.current === null) {
@@ -381,8 +386,8 @@ export function ReelFeed({
 
   const counterText =
     width >= 480
-      ? `Slide ${displayItems.length > 0 ? activeIndex + 1 : 0} / ${displayItems.length}`
-      : `S. ${String(displayItems.length > 0 ? activeIndex + 1 : 0).padStart(2, '0')} / ${String(displayItems.length).padStart(2, '0')}`;
+      ? `Section ${displayItems.length > 0 ? activeIndex + 1 : 0} / ${displayItems.length}`
+      : `${String(displayItems.length > 0 ? activeIndex + 1 : 0).padStart(2, '0')} / ${String(displayItems.length).padStart(2, '0')}`;
 
   const renderItem = useCallback(
     ({ item: display }: { item: DisplaySlideItem }) => {
@@ -407,6 +412,7 @@ export function ReelFeed({
           onToggleBookmark={() => void handleToggleBookmark(display)}
           onOpenNote={() => setNoteOpen(true)}
           onOpenPdf={() => setPdfOpen(true)}
+          onOpenType={() => setTypeOpen(true)}
           onOpenJump={() => {
             setJumpInitialTab('chapters');
             setJumpOpen(true);
@@ -482,7 +488,7 @@ export function ReelFeed({
   const webInitialNum = Math.min(displayItems.length, 6);
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, Platform.OS === 'web' && styles.webTransparent]}>
       <ReaderHeader
         isWideHeader={isWideHeader}
         isDesktop={isDesktop}
@@ -491,7 +497,7 @@ export function ReelFeed({
         counterText={counterText}
         activeIndex={activeIndex}
         slideCount={displayItems.length}
-        isDarkActive={themeMode === 'dark'}
+        isDarkActive={isDarkActive}
         onBack={onBack}
         onOpenJump={() => {
           setJumpInitialTab(chapters.length > 0 ? 'chapters' : 'grid');
@@ -558,6 +564,11 @@ export function ReelFeed({
       ) : null}
 
       <ToastBanner message={toastMessage} />
+
+      <ReaderAppearancePopover
+        visible={typeOpen}
+        onClose={() => setTypeOpen(false)}
+      />
 
       <NoteSheet
         visible={noteOpen}
@@ -642,6 +653,9 @@ export function ReelFeed({
 }
 
 const styles = StyleSheet.create((theme) => ({
+  webTransparent: {
+    backgroundColor: 'transparent',
+  },
   container: {
     flex: 1,
     minWidth: 0,

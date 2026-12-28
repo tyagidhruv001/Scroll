@@ -8,10 +8,13 @@ import { importPdfFile, pickAndImportPdf, type ImportPdfResult } from '../src/im
 import { WEB_PDF_BUDGET } from '../src/pdf/webMemoryBudget';
 import { uiState$ } from '../src/state/uiState';
 import { BottomNav } from '../src/ui/BottomNav';
+import { glassSurface } from '../src/ui/glass';
+import { GlassHeader } from '../src/ui/GlassHeader';
 import { Icon } from '../src/ui/Icon';
 import { PdfDropZone } from '../src/ui/PdfDropZone';
 import { ToastBanner } from '../src/ui/ReaderSheets';
 import { ResponsiveShell } from '../src/ui/ResponsiveShell';
+import { resolveEffectiveDark } from '../src/ui/themeUtils';
 
 export default function ConvertScreen() {
   const router = useRouter();
@@ -23,6 +26,8 @@ export default function ConvertScreen() {
   const importProgress = useSelector(uiState$.importProgress);
   const importError = useSelector(uiState$.importError);
   const toastMessage = useSelector(uiState$.toastMessage);
+  const themeMode = useSelector(uiState$.themeMode);
+  const isDark = resolveEffectiveDark(themeMode);
 
   const [dragActive, setDragActive] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
@@ -115,31 +120,36 @@ export default function ConvertScreen() {
 
   return (
     <ResponsiveShell activeNav="convert" variant="workspace">
-      <View style={[styles.topHeader, isWide && styles.topHeaderWide]}>
-        <View>
-          <Text style={styles.subLabel}>Local engine</Text>
-          <Text style={styles.pageTitle}>Convert PDF</Text>
-        </View>
-      </View>
+      <GlassHeader title="Convert PDF" isWide={isWide} />
 
       <ScrollView contentContainerStyle={[styles.body, isWide && styles.bodyWide]}>
         <View style={[styles.layout, isWide && styles.layoutWide]}>
-          <View style={isWide ? styles.dropColWide : undefined}>
+          <View style={[styles.dropCol, isWide && styles.dropColWide]}>
+            <Text style={styles.sectionLabel}>IMPORT DOCUMENT</Text>
             <PdfDropZone
               disabled={isImporting}
               onFileDropped={handleDropFile}
               onDragStateChange={setDragActive}
             >
-              <View style={[styles.dropCard, dragActive && styles.dropCardActive]}>
+              <View
+                style={[
+                  styles.dropCard,
+                  dragActive && styles.dropCardActive,
+                  glassSurface(isDark, 'card'),
+                ]}
+              >
                 <View style={styles.dropIcon}>
-                  <Icon name="convert" size={24} color={theme.colors.onPrimary} />
+                  <Icon name="convert" size={24} color={theme.colors.text} />
                 </View>
+
+                <Text style={styles.dropHeading}>
+                  {dragActive ? 'Drop PDF to convert' : 'Select PDF from Device'}
+                </Text>
                 <Text style={styles.dropTitle}>
-                  {dragActive ? 'Drop PDF to convert' : 'Turn any PDF into vertical scrolls'}
+                  Turn any PDF into vertical scrolls
                 </Text>
                 <Text style={styles.dropBody}>
-                  Files are validated and hashed directly on your device. Nothing is uploaded to a
-                  server.
+                  Files are validated, hashed, and transformed directly inside your browser worker. Nothing is uploaded to a server.
                 </Text>
 
                 {isImporting ? (
@@ -167,10 +177,11 @@ export default function ConvertScreen() {
                         hovered && styles.primaryBtnHover,
                       ]}
                     >
-                      <Text style={styles.primaryBtnText}>Choose PDF file</Text>
+                      <Icon name="convert" size={16} color={theme.colors.onPrimary} />
+                      <Text style={styles.primaryBtnText}>Choose PDF & Convert</Text>
                     </Pressable>
                     {Platform.OS === 'web' ? (
-                      <Text style={styles.dropHint}>Or drag and drop a .pdf file here</Text>
+                      <Text style={styles.dropHint}>Or drag and drop a .pdf file into this panel</Text>
                     ) : null}
                   </>
                 )}
@@ -178,40 +189,42 @@ export default function ConvertScreen() {
             </PdfDropZone>
 
             {importError ? (
-              <View style={styles.errorCard}>
+              <View style={[styles.errorCard, glassSurface(isDark, 'subtle')]}>
                 <Text style={styles.errorLabel}>Rejected</Text>
                 <Text style={styles.errorText}>{importError}</Text>
               </View>
             ) : null}
           </View>
 
-          <View style={[styles.checksCard, isWide && styles.checksColWide]}>
-            <Text style={styles.checksLabel}>Safety checks</Text>
-            <CheckRow title="Magic header" detail="%PDF- signature verified first" />
-            <CheckRow
-              title="File size cap"
-              detail={
-                Platform.OS === 'web'
-                  ? `${Math.round(WEB_PDF_BUDGET.maxPdfBytes / (1024 * 1024))} MB browser limit (25 MB page-viewer cache)`
-                  : `${Math.round(PDF_SECURITY_LIMITS.maxPdfBytes / (1024 * 1024))} MB maximum`
-              }
-            />
-            <CheckRow
-              title="Memory budget"
-              detail={`1 MB stream hash · 64 KB range load · ${WEB_PDF_BUDGET.maxPages} pages / ${Math.round(WEB_PDF_BUDGET.maxExtractedChars / 1_000_000)}M chars`}
-            />
-            <CheckRow
-              title="Bitmap cap"
-              detail={`${PDF_SECURITY_LIMITS.maxBitmapWidthPx}×${PDF_SECURITY_LIMITS.maxBitmapHeightPx}px render ceiling`}
-            />
-            <CheckRow
-              title="Sandbox isolation"
-              detail="No PDF scripts, XFA forms, or URI actions"
-            />
-            <CheckRow
-              title="Extraction engine"
-              detail="Web pdf.js worker (200-page cap) · Native PDFium / PDFKit next"
-            />
+          <View style={[styles.checksCol, isWide && styles.checksColWide]}>
+            <Text style={styles.sectionLabel}>SAFETY GUARANTEES</Text>
+            <View style={[styles.checksCard, glassSurface(isDark, 'card')]}>
+              <CheckRow title="Magic header" detail="%PDF- signature verified before parsing" isFirst />
+              <CheckRow
+                title="File size cap"
+                detail={
+                  Platform.OS === 'web'
+                    ? `${Math.round(WEB_PDF_BUDGET.maxPdfBytes / (1024 * 1024))} MB browser limit (25 MB page-viewer cache)`
+                    : `${Math.round(PDF_SECURITY_LIMITS.maxPdfBytes / (1024 * 1024))} MB maximum`
+                }
+              />
+              <CheckRow
+                title="Memory budget"
+                detail={`1 MB stream hash · 64 KB range load · ${WEB_PDF_BUDGET.maxPages} pages / ${Math.round(WEB_PDF_BUDGET.maxExtractedChars / 1_000_000)}M chars`}
+              />
+              <CheckRow
+                title="Bitmap cap"
+                detail={`${PDF_SECURITY_LIMITS.maxBitmapWidthPx}×${PDF_SECURITY_LIMITS.maxBitmapHeightPx}px render ceiling`}
+              />
+              <CheckRow
+                title="Sandbox isolation"
+                detail="No PDF scripts, XFA forms, annotations, or external URI fetches"
+              />
+              <CheckRow
+                title="Text-based PDFs"
+                detail="Web pdf.js worker extracts text & layout locally. Scanned image-only PDFs require OCR (not yet built in)."
+              />
+            </View>
           </View>
         </View>
       </ScrollView>
@@ -222,9 +235,17 @@ export default function ConvertScreen() {
   );
 }
 
-function CheckRow({ title, detail }: { title: string; detail: string }) {
+function CheckRow({
+  title,
+  detail,
+  isFirst = false,
+}: {
+  title: string;
+  detail: string;
+  isFirst?: boolean;
+}) {
   return (
-    <View style={styles.checkRow}>
+    <View style={[styles.checkRow, isFirst && styles.checkRowFirst]}>
       <Text style={styles.checkTitle}>{title}</Text>
       <Text style={styles.checkDetail}>{detail}</Text>
     </View>
@@ -232,83 +253,109 @@ function CheckRow({ title, detail }: { title: string; detail: string }) {
 }
 
 const styles = StyleSheet.create((theme) => ({
-  topHeader: {
-    paddingHorizontal: 16,
-    paddingVertical: 16,
-    borderBottomWidth: 1,
-    borderBottomColor: theme.colors.outlineVariant,
-  },
-  topHeaderWide: {
-    paddingHorizontal: 32,
-  },
-  subLabel: {
+  sectionLabel: {
     fontFamily: theme.fonts.body,
-    fontSize: 12,
-    lineHeight: 16,
-    color: theme.colors.textSecondary,
-    fontWeight: '400',
-  },
-  pageTitle: {
-    fontFamily: theme.fonts.display,
-    color: theme.colors.text,
-    fontSize: 32,
-    lineHeight: 36,
-    fontWeight: '400',
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '600',
+    letterSpacing: 0.8,
+    color: theme.colors.textMuted,
   },
   body: {
-    padding: 16,
-    paddingBottom: 32,
+    padding: 20,
+    paddingBottom: 36,
   },
   bodyWide: {
     padding: 32,
   },
   layout: {
-    gap: 16,
+    gap: 20,
   },
   layoutWide: {
     flexDirection: 'row',
     alignItems: 'flex-start',
     gap: 24,
   },
+  dropCol: {
+    gap: 10,
+  },
   dropColWide: {
-    flex: 1.3,
-    gap: 16,
+    flex: 1.25,
+  },
+  checksCol: {
+    gap: 10,
   },
   checksColWide: {
     flex: 1,
   },
   dropCard: {
-    borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surface,
-    borderRadius: 16,
-    padding: 32,
+    borderWidth: 1.5,
+    borderStyle: 'dashed',
+    borderColor: theme.colors.glassBorderStrong,
+    backgroundColor: theme.colors.glassCard,
+    borderRadius: 20,
+    paddingHorizontal: 24,
+    paddingVertical: 32,
     alignItems: 'center',
-    gap: 12,
+    gap: 10,
   },
   dropCardActive: {
     borderColor: theme.colors.primary,
     borderWidth: 2,
-    borderStyle: 'dashed',
-    backgroundColor: theme.colors.surfaceVariant,
+    backgroundColor: theme.colors.glassCardStrong,
   },
-  dropHint: {
+  dropIcon: {
+    width: 54,
+    height: 54,
+    borderRadius: 27,
+    borderWidth: 1,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.surfaceVariant,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 4,
+  },
+  dropHeading: {
+    fontFamily: theme.fonts.display,
+    color: theme.colors.text,
+    fontSize: 28,
+    lineHeight: 32,
+    textAlign: 'center',
+  },
+  dropTitle: {
+    fontFamily: theme.fonts.body,
+    color: theme.colors.text,
+    fontSize: 15,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  dropBody: {
     fontFamily: theme.fonts.body,
     color: theme.colors.textSecondary,
-    fontSize: 12,
+    fontSize: 14,
+    lineHeight: 20,
+    textAlign: 'center',
+    maxWidth: 400,
+    marginBottom: 4,
+  },
+  dropHint: {
+    fontFamily: theme.fonts.mono,
+    color: theme.colors.textMuted,
+    fontSize: 11,
     lineHeight: 16,
+    marginTop: 2,
   },
   progressBox: {
     width: '100%',
     alignItems: 'center',
     gap: 12,
-    marginTop: 4,
+    marginTop: 6,
   },
   progressTrack: {
     width: '100%',
     height: 6,
     borderRadius: 3,
-    backgroundColor: theme.colors.surfaceContainer,
+    backgroundColor: theme.colors.surfaceContainerHigh,
     overflow: 'hidden',
   },
   progressFill: {
@@ -323,9 +370,10 @@ const styles = StyleSheet.create((theme) => ({
   },
   cancelBtn: {
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
-    borderRadius: 8,
-    paddingHorizontal: 16,
+    borderColor: theme.colors.glassBorderStrong,
+    backgroundColor: theme.colors.surfaceVariant,
+    borderRadius: 10,
+    paddingHorizontal: 18,
     paddingVertical: 8,
   },
   cancelBtnText: {
@@ -334,34 +382,15 @@ const styles = StyleSheet.create((theme) => ({
     fontSize: 13,
     fontWeight: '500',
   },
-  dropIcon: {
-    width: 48,
-    height: 48,
-    borderRadius: 12,
-    backgroundColor: theme.colors.primary,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  dropTitle: {
-    fontFamily: theme.fonts.display,
-    color: theme.colors.text,
-    fontSize: 28,
-    lineHeight: 32,
-    textAlign: 'center',
-  },
-  dropBody: {
-    fontFamily: theme.fonts.body,
-    color: theme.colors.textSecondary,
-    fontSize: 14,
-    lineHeight: 20,
-    textAlign: 'center',
-    maxWidth: 380,
-  },
   primaryBtn: {
     marginTop: 4,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
     backgroundColor: theme.colors.primary,
-    borderRadius: 8,
-    paddingHorizontal: 20,
+    borderRadius: 12,
+    paddingHorizontal: 22,
     paddingVertical: 12,
   },
   primaryBtnHover: {
@@ -375,17 +404,21 @@ const styles = StyleSheet.create((theme) => ({
   },
   errorCard: {
     borderWidth: 1,
-    borderColor: theme.colors.primary,
-    backgroundColor: theme.colors.surfaceVariant,
-    borderRadius: 12,
+    borderLeftWidth: 4,
+    borderColor: theme.colors.glassBorderStrong,
+    borderLeftColor: theme.colors.primary,
+    backgroundColor: theme.colors.glassCardStrong,
+    borderRadius: 14,
     padding: 16,
     gap: 4,
+    marginTop: 4,
   },
   errorLabel: {
-    fontFamily: theme.fonts.body,
+    fontFamily: theme.fonts.mono,
     color: theme.colors.text,
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: '600',
+    letterSpacing: 0.2,
   },
   errorText: {
     fontFamily: theme.fonts.body,
@@ -395,23 +428,21 @@ const styles = StyleSheet.create((theme) => ({
   },
   checksCard: {
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surfaceVariant,
-    borderRadius: 16,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.glassCard,
+    borderRadius: 20,
     padding: 20,
     gap: 12,
   },
-  checksLabel: {
-    fontFamily: theme.fonts.body,
-    color: theme.colors.text,
-    fontSize: 14,
-    fontWeight: '600',
-  },
   checkRow: {
     borderTopWidth: 1,
-    borderTopColor: theme.colors.outlineVariant,
+    borderTopColor: theme.colors.glassBorder,
     paddingTop: 12,
-    gap: 2,
+    gap: 3,
+  },
+  checkRowFirst: {
+    borderTopWidth: 0,
+    paddingTop: 0,
   },
   checkTitle: {
     fontFamily: theme.fonts.body,
@@ -423,6 +454,6 @@ const styles = StyleSheet.create((theme) => ({
     fontFamily: theme.fonts.body,
     color: theme.colors.textSecondary,
     fontSize: 12,
-    lineHeight: 17,
+    lineHeight: 18,
   },
 }));

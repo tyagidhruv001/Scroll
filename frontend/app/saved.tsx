@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
+  Platform,
   Pressable,
   Text,
   TextInput,
@@ -14,13 +15,17 @@ import { uiState$ } from '../src/state/uiState';
 import { scrollRepository } from '../src/storage/repository';
 import type { FeedSlideItem } from '../src/storage/types';
 import { BottomNav } from '../src/ui/BottomNav';
+import { glassSurface } from '../src/ui/glass';
+import { GlassHeader } from '../src/ui/GlassHeader';
 import { Icon } from '../src/ui/Icon';
 import { ToastBanner } from '../src/ui/ReaderSheets';
 import { ResponsiveShell } from '../src/ui/ResponsiveShell';
+import { resolveEffectiveDark } from '../src/ui/themeUtils';
 import { exportMarkdownFile } from '../src/utils/exportMarkdown';
 import { formatSavedMarkdown, type MarkdownExportEntry } from '../src/utils/formatMarkdown';
+import { shareQuoteText } from '../src/utils/shareQuote';
 
-type SavedTab = 'bookmarks' | 'liked' | 'notes';
+type SavedTab = 'liked' | 'bookmarks' | 'notes';
 
 interface SavedRow {
   id: string;
@@ -33,8 +38,8 @@ interface SavedRow {
 }
 
 const TABS: readonly { id: SavedTab; label: string }[] = [
-  { id: 'bookmarks', label: 'Saved' },
-  { id: 'liked', label: 'Liked' },
+  { id: 'liked', label: 'Highlights' },
+  { id: 'bookmarks', label: 'Bookmarks' },
   { id: 'notes', label: 'Notes' },
 ];
 
@@ -48,14 +53,23 @@ export default function SavedScreen() {
   const [tab, setTab] = useState<SavedTab>('bookmarks');
   const [query, setQuery] = useState('');
   const [rows, setRows] = useState<SavedRow[]>([]);
-  const [exportMsg, setExportMsg] = useState<string | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
-  const exportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadSeqRef = useRef(0);
   const savedRevision = useSelector(uiState$.savedRevision);
+  const themeMode = useSelector(uiState$.themeMode);
+  const isDark = resolveEffectiveDark(themeMode);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMsg(null), 1800);
+  }, []);
 
   useEffect(() => {
     return () => {
-      if (exportTimerRef.current) clearTimeout(exportTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, []);
 
@@ -119,21 +133,45 @@ export default function SavedScreen() {
       const today = new Date().toISOString().slice(0, 10);
       const md = formatSavedMarkdown(entries, today);
       const status = await exportMarkdownFile(md, `scroll-notes-${today}.md`);
-      setExportMsg(status);
-      if (exportTimerRef.current) clearTimeout(exportTimerRef.current);
-      exportTimerRef.current = setTimeout(() => setExportMsg(null), 2000);
+      showToast(status);
+    } catch {
+      showToast('Could not export Markdown');
     } finally {
       setIsExporting(false);
     }
-  }, []);
+  }, [showToast]);
+
+  const handleCopyRow = useCallback(
+    async (item: SavedRow) => {
+      const text = [item.heading, item.snippet]
+        .filter(Boolean)
+        .join('\n\n')
+        .concat(`\n— ${item.docTitle}, p.${item.sourcePageIndex + 1}`);
+      if (Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(text);
+          showToast('Copied passage');
+          return;
+        } catch {
+          // Fall through to share helper.
+        }
+      }
+      const status = await shareQuoteText(text, item.docTitle);
+      showToast(status);
+    },
+    [showToast],
+  );
 
   const loadSaved = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    try {
     const [feedItems, bms, hls, notes] = await Promise.all([
       scrollRepository.listAllFeedSlides(),
       scrollRepository.listBookmarks(),
       scrollRepository.listHighlights(),
       scrollRepository.listNotes(),
     ]);
+    if (seq !== loadSeqRef.current) return;
     const slideMap = new Map<string, FeedSlideItem>(
       feedItems.map((i) => [i.slide.id, i]),
     );
@@ -188,7 +226,10 @@ export default function SavedScreen() {
         };
       }),
     );
-  }, [tab]);
+    } catch {
+      if (seq === loadSeqRef.current) showToast('Could not load saved items');
+    }
+  }, [showToast, tab]);
 
   useFocusEffect(
     useCallback(() => {
@@ -211,63 +252,96 @@ export default function SavedScreen() {
     );
   }, [query, rows]);
 
+  const openRow = useCallback(
+    (item: SavedRow) => {
+      router.push({
+        pathname: '/reader/[id]',
+        params: { id: item.documentId, slide: String(item.slideIndex) },
+      });
+    },
+    [router],
+  );
+
   const renderRow = useCallback(
     ({ item }: { item: SavedRow }) => (
-      <Pressable
-        onPress={() =>
-          router.push({
-            pathname: '/reader/[id]',
-            params: { id: item.documentId, slide: String(item.slideIndex) },
-          })
-        }
-        style={({ hovered }) => [
+      <View
+        style={[
           styles.card,
+          tab !== 'bookmarks' && styles.cardQuoted,
           numCols > 1 && styles.cardGrid,
-          hovered && styles.cardHover,
+          glassSurface(isDark, 'subtle'),
         ]}
       >
-        <View style={styles.cardMetaRow}>
-          <Text style={styles.cardDoc} numberOfLines={1}>
-            {item.docTitle}
+        <Pressable onPress={() => openRow(item)} style={styles.cardBody}>
+          <View style={styles.cardMetaRow}>
+            <Text style={styles.cardDoc} numberOfLines={1}>
+              {item.docTitle.replace(/\.pdf$/i, '')}
+            </Text>
+            <Text style={styles.cardPage}>
+              P.{item.sourcePageIndex + 1} · #{item.slideIndex + 1}
+            </Text>
+          </View>
+          <Text style={styles.cardHeading} numberOfLines={2}>
+            {item.heading}
           </Text>
-          <Text style={styles.cardPage}>
-            P. {item.sourcePageIndex + 1} · #{item.slideIndex + 1}
-          </Text>
+          {item.snippet ? (
+            <View style={[styles.snippetWrap, tab === 'liked' && styles.highlightWash]}>
+              <Text style={styles.cardSnippet} numberOfLines={4}>
+                {item.snippet}
+              </Text>
+            </View>
+          ) : null}
+        </Pressable>
+
+        <View style={styles.cardActions}>
+          <Pressable
+            onPress={() => openRow(item)}
+            style={({ hovered }) => [styles.actionLink, hovered && styles.actionHover]}
+          >
+            <Text style={styles.actionLinkText}>Open Section</Text>
+            <Icon name="arrowRight" size={13} color={theme.colors.text} />
+          </Pressable>
+          <Pressable
+            onPress={() => void handleCopyRow(item)}
+            style={({ hovered }) => [styles.copyBtn, hovered && styles.actionHover]}
+            accessibilityLabel="Copy passage"
+          >
+            <Icon name="copy" size={14} color={theme.colors.textSecondary} />
+          </Pressable>
         </View>
-        <Text style={styles.cardHeading} numberOfLines={2}>
-          {item.heading}
-        </Text>
-        {item.snippet ? (
-          <Text style={styles.cardSnippet} numberOfLines={3}>
-            {item.snippet}
-          </Text>
-        ) : null}
-      </Pressable>
+      </View>
     ),
-    [numCols, router],
+    [handleCopyRow, isDark, numCols, openRow, tab, theme.colors.text, theme.colors.textSecondary],
   );
+
+  const placeholderLabel =
+    tab === 'liked'
+      ? 'Search highlights'
+      : tab === 'bookmarks'
+        ? 'Search bookmarks'
+        : 'Search notes';
 
   return (
     <ResponsiveShell activeNav="saved" variant="workspace">
-      <View style={[styles.header, isWide && styles.headerWide]}>
-        <View>
-          <Text style={styles.subLabel}>Distilled deck</Text>
-          <Text style={styles.title}>Saved</Text>
-        </View>
-        <Pressable
-          onPress={() => void handleExportMarkdown()}
-          disabled={isExporting}
-          style={({ hovered }) => [
-            styles.exportBtn,
-            hovered && styles.exportBtnHover,
-          ]}
-          accessibilityLabel="Export saved highlights and notes as Markdown"
-        >
-          <Text style={styles.exportBtnText}>
-            {isExporting ? 'Exporting' : 'Export .md'}
-          </Text>
-        </Pressable>
-      </View>
+      <GlassHeader
+        title="Saved"
+        isWide={isWide}
+        right={
+          <Pressable
+            onPress={() => void handleExportMarkdown()}
+            disabled={isExporting}
+            style={({ hovered }) => [
+              styles.exportBtn,
+              hovered && styles.exportBtnHover,
+            ]}
+            accessibilityLabel="Export saved highlights and notes as Markdown"
+          >
+            <Text style={styles.exportBtnText}>
+              {isExporting ? 'Exporting…' : 'Export .md'}
+            </Text>
+          </Pressable>
+        }
+      />
 
       <View
         style={[
@@ -284,6 +358,8 @@ export default function SavedScreen() {
                 key={t.id}
                 onPress={() => setTab(t.id)}
                 style={[styles.tabChip, active && styles.tabChipActive]}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
               >
                 <Text style={[styles.tabText, active && styles.tabTextActive]}>
                   {t.label}
@@ -294,16 +370,16 @@ export default function SavedScreen() {
         </View>
 
         <View style={[styles.searchRow, numCols > 1 && styles.searchRowWide]}>
-          <Icon name="search" size={16} color={theme.colors.textSecondary} />
+          <Icon name="search" size={16} color={theme.colors.textMuted} />
           <TextInput
             value={query}
             onChangeText={setQuery}
-            placeholder={`Search ${tab}`}
-            placeholderTextColor={theme.colors.textSecondary}
+            placeholder={placeholderLabel}
+            placeholderTextColor={theme.colors.textMuted}
             style={styles.searchInput}
           />
           {query.length > 0 ? (
-            <Pressable onPress={() => setQuery('')} hitSlop={8}>
+            <Pressable onPress={() => setQuery('')} hitSlop={8} accessibilityLabel="Clear search">
               <Icon name="close" size={14} color={theme.colors.textSecondary} />
             </Pressable>
           ) : null}
@@ -322,21 +398,43 @@ export default function SavedScreen() {
         keyExtractor={(item) => item.id}
         renderItem={renderRow}
         ListEmptyComponent={
-          <View style={styles.empty}>
-            <Text style={styles.emptyTitle}>
-              {tab === 'bookmarks'
-                ? 'Nothing saved yet'
-                : tab === 'liked'
-                  ? 'No liked slides yet'
-                  : 'No notes yet'}
-            </Text>
-            <Text style={styles.emptyBody}>
-              {tab === 'bookmarks'
-                ? 'Double-tap any slide or press Save on the right rail.'
-                : tab === 'liked'
-                  ? 'Tap the Heart button on insightful slides to collect them.'
-                  : 'Tap Note on the right rail to capture a note.'}
-            </Text>
+          <View style={[styles.emptyWrap, numCols > 1 && styles.emptyWrapGrid, isWide && styles.emptyWrapWide]}>
+            <View style={[styles.emptyCard, glassSurface(isDark, 'card')]}>
+              <View style={styles.emptyIcon}>
+                <Icon
+                  name={tab === 'liked' ? 'spark' : tab === 'bookmarks' ? 'bookmark' : 'quote'}
+                  size={20}
+                  color={theme.colors.text}
+                />
+              </View>
+              <Text style={styles.emptyTitle}>
+                {query.trim()
+                  ? tab === 'bookmarks'
+                    ? 'No matching bookmarks'
+                    : tab === 'liked'
+                      ? 'No matching highlights'
+                      : 'No matching notes'
+                  : tab === 'bookmarks'
+                    ? 'No bookmarks yet'
+                    : tab === 'liked'
+                      ? 'No highlights yet'
+                      : 'No notes yet'}
+              </Text>
+              <Text style={styles.emptyBody}>
+                {query.trim()
+                  ? 'Try another keyword or clear your search filter.'
+                  : tab === 'bookmarks'
+                    ? 'Double-tap any section or tap Save on the Reader action rail.'
+                    : tab === 'liked'
+                      ? 'Tap Highlight on passages you want to revisit.'
+                      : 'Tap Notes on any section to capture thoughts in your own words.'}
+              </Text>
+              {query.trim() ? (
+                <Pressable onPress={() => setQuery('')} style={styles.clearBtn}>
+                  <Text style={styles.clearBtnText}>Clear search</Text>
+                </Pressable>
+              ) : null}
+            </View>
           </View>
         }
         contentContainerStyle={[
@@ -345,65 +443,40 @@ export default function SavedScreen() {
         ]}
       />
 
-      <ToastBanner message={exportMsg} />
+      <ToastBanner message={toastMsg} />
       <BottomNav active="saved" />
     </ResponsiveShell>
   );
 }
 
 const styles = StyleSheet.create((theme) => ({
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-    paddingHorizontal: 16,
-    paddingVertical: 16,
-    borderBottomWidth: 1,
-    borderBottomColor: theme.colors.outlineVariant,
-  },
-  headerWide: {
-    paddingHorizontal: 32,
-  },
   exportBtn: {
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surface,
-    borderRadius: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.surfaceVariant,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
   },
   exportBtnHover: {
-    backgroundColor: theme.colors.surfaceVariant,
-    borderColor: theme.colors.outline,
+    backgroundColor: theme.colors.glassCardStrong,
+    borderColor: theme.colors.glassBorderStrong,
   },
   exportBtnText: {
-    fontFamily: theme.fonts.body,
+    fontFamily: theme.fonts.mono,
     color: theme.colors.text,
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: '500',
   },
-  subLabel: {
-    fontFamily: theme.fonts.body,
-    fontSize: 12,
-    lineHeight: 16,
-    color: theme.colors.textSecondary,
-    fontWeight: '400',
-  },
-  title: {
-    fontFamily: theme.fonts.display,
-    color: theme.colors.text,
-    fontSize: 32,
-    lineHeight: 36,
-    fontWeight: '400',
-  },
   controls: {
-    padding: 16,
+    paddingHorizontal: 20,
+    paddingTop: 18,
+    paddingBottom: 14,
     gap: 12,
   },
   controlsWide: {
     paddingHorizontal: 32,
-    paddingTop: 24,
+    paddingTop: 22,
     paddingBottom: 16,
   },
   controlsRow: {
@@ -416,18 +489,18 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: 'row',
     gap: 4,
     padding: 4,
-    borderRadius: 10,
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surfaceVariant,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.glassCard,
   },
   tabRowWide: {
-    width: 300,
+    width: 320,
   },
   tabChip: {
     flex: 1,
-    borderRadius: 6,
-    paddingVertical: 6,
+    borderRadius: 8,
+    paddingVertical: 7,
     alignItems: 'center',
   },
   tabChipActive: {
@@ -441,17 +514,18 @@ const styles = StyleSheet.create((theme) => ({
   },
   tabTextActive: {
     color: theme.colors.onPrimary,
+    fontWeight: '600',
   },
   searchRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surface,
-    borderRadius: 8,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.glassCard,
+    borderRadius: 12,
     paddingHorizontal: 12,
-    height: 40,
+    height: 42,
   },
   searchRowWide: {
     flex: 1,
@@ -468,11 +542,11 @@ const styles = StyleSheet.create((theme) => ({
     paddingBottom: 32,
   },
   listSingleCol: {
-    paddingHorizontal: 16,
+    paddingHorizontal: 20,
     gap: 12,
   },
   gridRow: {
-    paddingHorizontal: 16,
+    paddingHorizontal: 20,
     gap: 12,
     marginBottom: 12,
   },
@@ -482,29 +556,35 @@ const styles = StyleSheet.create((theme) => ({
     marginBottom: 16,
   },
   card: {
-    padding: 20,
-    borderRadius: 16,
+    padding: 18,
+    borderRadius: 18,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surface,
-    gap: 8,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.glassCard,
+    gap: 12,
+    justifyContent: 'space-between',
+  },
+  cardQuoted: {
+    borderLeftWidth: 4,
+    borderLeftColor: theme.colors.primary,
   },
   cardGrid: {
     flex: 1,
+    maxWidth: '49%',
   },
-  cardHover: {
-    borderColor: theme.colors.outline,
-    backgroundColor: theme.colors.surfaceVariant,
+  cardBody: {
+    gap: 8,
   },
   cardMetaRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     gap: 8,
+    alignItems: 'center',
   },
   cardDoc: {
     flex: 1,
     fontFamily: theme.fonts.body,
-    color: theme.colors.textSecondary,
+    color: theme.colors.textMuted,
     fontSize: 12,
     fontWeight: '500',
   },
@@ -520,27 +600,107 @@ const styles = StyleSheet.create((theme) => ({
     fontSize: 22,
     lineHeight: 26,
   },
+  snippetWrap: {
+    borderRadius: 10,
+  },
+  highlightWash: {
+    backgroundColor: theme.colors.glassHighlight,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderWidth: 1,
+    borderColor: theme.colors.glassBorder,
+  },
   cardSnippet: {
     fontFamily: theme.fonts.body,
     color: theme.colors.textSecondary,
     fontSize: 14,
     lineHeight: 20,
   },
-  empty: {
-    paddingHorizontal: 24,
-    paddingVertical: 48,
-    gap: 8,
+  cardActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: theme.colors.glassBorder,
+  },
+  actionLink: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 4,
+    paddingHorizontal: 6,
+    borderRadius: 8,
+  },
+  actionHover: {
+    backgroundColor: theme.colors.surfaceVariant,
+  },
+  actionLinkText: {
+    fontFamily: theme.fonts.body,
+    fontSize: 12,
+    fontWeight: '600',
+    color: theme.colors.text,
+  },
+  copyBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.surfaceVariant,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  emptyWrap: { paddingHorizontal: 0, paddingTop: 12 },
+  emptyWrapGrid: { paddingHorizontal: 20 },
+  emptyWrapWide: { paddingHorizontal: 32 },
+  emptyCard: {
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.glassCard,
+    padding: 28,
+    alignItems: 'center',
+    gap: 10,
+  },
+  emptyIcon: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    borderWidth: 1,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.surfaceVariant,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   emptyTitle: {
     fontFamily: theme.fonts.display,
     color: theme.colors.text,
-    fontSize: 26,
-    lineHeight: 30,
+    fontSize: 24,
+    lineHeight: 28,
+    textAlign: 'center',
+  },
+  clearBtn: {
+    marginTop: 4,
+    borderWidth: 1,
+    borderColor: theme.colors.glassBorderStrong,
+    backgroundColor: theme.colors.surfaceVariant,
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+  },
+  clearBtnText: {
+    fontFamily: theme.fonts.body,
+    color: theme.colors.text,
+    fontSize: 12,
+    fontWeight: '600',
   },
   emptyBody: {
     fontFamily: theme.fonts.body,
     color: theme.colors.textSecondary,
     fontSize: 14,
     lineHeight: 20,
+    textAlign: 'center',
+    maxWidth: 360,
   },
 }));

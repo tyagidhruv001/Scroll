@@ -21,11 +21,13 @@ export interface UseReaderNavigationParams {
   jumpOpen: boolean;
   pdfOpen: boolean;
   searchOpen: boolean;
+  typeOpen?: boolean;
   setNoteOpen: (open: boolean) => void;
   setJumpOpen: (open: boolean) => void;
   setJumpInitialTab: (tab: 'chapters' | 'grid') => void;
   setPdfOpen: (open: boolean) => void;
   setSearchOpen: (open: boolean) => void;
+  setTypeOpen?: (open: boolean) => void;
   onToggleLike: (display: DisplaySlideItem) => void;
   onToggleBookmark: (display: DisplaySlideItem) => void;
 }
@@ -46,11 +48,13 @@ export function useReaderNavigation({
   jumpOpen,
   pdfOpen,
   searchOpen,
+  typeOpen = false,
   setNoteOpen,
   setJumpOpen,
   setJumpInitialTab,
   setPdfOpen,
   setSearchOpen,
+  setTypeOpen,
   onToggleLike,
   onToggleBookmark,
 }: UseReaderNavigationParams) {
@@ -150,9 +154,10 @@ export function useReaderNavigation({
         setJumpOpen(false);
         setPdfOpen(false);
         setSearchOpen(false);
+        setTypeOpen?.(false);
         return;
       }
-      if (noteOpen || jumpOpen || pdfOpen || searchOpen) return;
+      if (noteOpen || jumpOpen || pdfOpen || searchOpen || typeOpen) return;
       const key = event.key.toLowerCase();
       if (event.key === '/') {
         event.preventDefault();
@@ -197,7 +202,9 @@ export function useReaderNavigation({
     setNoteOpen,
     setPdfOpen,
     setSearchOpen,
+    setTypeOpen,
     sourceItemsLength,
+    typeOpen,
   ]);
 
   // Execute sidebar jump / note / grid commands without storing callbacks in observables.

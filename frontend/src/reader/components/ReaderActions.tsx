@@ -1,7 +1,11 @@
 import React, { memo } from 'react';
 import { Pressable, Text, View } from 'react-native';
+import { useSelector } from '@legendapp/state/react';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
+import { uiState$ } from '../../state/uiState';
+import { glassSurface } from '../../ui/glass';
 import { Icon } from '../../ui/Icon';
+import { resolveEffectiveDark } from '../../ui/themeUtils';
 
 export interface ReaderActionsProps {
   isWide: boolean;
@@ -12,9 +16,14 @@ export interface ReaderActionsProps {
   onToggleBookmark: () => void;
   onOpenNote: () => void;
   onOpenPdf: () => void;
+  onOpenType?: () => void;
   onShare: () => void;
 }
 
+/**
+ * Circular frosted-glass right action rail matching the Stitch Scroll Reader
+ * strictly converted to monochrome Black & White.
+ */
 export const ReaderActions = memo(function ReaderActions({
   isWide,
   isLiked,
@@ -24,95 +33,113 @@ export const ReaderActions = memo(function ReaderActions({
   onToggleBookmark,
   onOpenNote,
   onOpenPdf,
+  onOpenType,
   onShare,
 }: ReaderActionsProps) {
+  const themeMode = useSelector(uiState$.themeMode);
+  const isDark = resolveEffectiveDark(themeMode);
+
   return (
     <View style={isWide ? styles.railWide : styles.railFloating}>
-      <CircleAction
-        icon="heart"
-        label={isLiked ? '1' : 'Like'}
-        filled={isLiked}
-        mono={isLiked}
-        onPress={onToggleLike}
-        compact={!isWide}
-      />
-      <CircleAction
+      <GlassAction
         icon="bookmark"
-        label="Save"
+        label={isBookmarked ? 'Saved' : 'Save'}
+        a11yLabel={isBookmarked ? 'Remove bookmark' : 'Bookmark slide'}
         filled={isBookmarked}
+        compact={!isWide}
+        isDark={isDark}
         onPress={onToggleBookmark}
-        compact={!isWide}
       />
-      <CircleAction
-        icon="note"
-        label={hasNote ? '1' : 'Note'}
+      <GlassAction
+        icon="spark"
+        label="Highlight"
+        a11yLabel={isLiked ? 'Remove highlight' : 'Highlight passage'}
+        filled={isLiked}
+        compact={!isWide}
+        isDark={isDark}
+        onPress={onToggleLike}
+      />
+      <GlassAction
+        icon="quote"
+        label={hasNote ? 'Noted' : 'Notes'}
+        a11yLabel={hasNote ? 'Edit slide note' : 'Add note'}
         filled={hasNote}
-        mono={hasNote}
-        onPress={onOpenNote}
         compact={!isWide}
+        isDark={isDark}
+        onPress={onOpenNote}
       />
-      <CircleAction
+      <GlassAction
         icon="pdf"
         label="PDF"
-        onPress={onOpenPdf}
+        a11yLabel="Inspect original PDF page"
         compact={!isWide}
+        isDark={isDark}
+        onPress={onOpenPdf}
       />
-      <CircleAction
+      {onOpenType ? (
+        <GlassAction
+          icon="type"
+          label="Type"
+          a11yLabel="Typography settings"
+          compact={!isWide}
+          isDark={isDark}
+          onPress={onOpenType}
+        />
+      ) : null}
+      <GlassAction
         icon="share"
         label="Share"
-        onPress={onShare}
+        a11yLabel="Share passage quote"
         compact={!isWide}
+        isDark={isDark}
+        onPress={onShare}
       />
     </View>
   );
 });
 
-const CircleAction = memo(function CircleAction({
+const GlassAction = memo(function GlassAction({
   icon,
   label,
+  a11yLabel,
   filled = false,
-  mono = false,
   compact = false,
+  isDark,
   onPress,
 }: {
   icon: Parameters<typeof Icon>[0]['name'];
   label: string;
+  a11yLabel: string;
   filled?: boolean;
-  mono?: boolean;
   compact?: boolean;
+  isDark: boolean;
   onPress: () => void;
 }) {
   const { theme } = useUnistyles();
 
   return (
-    <View style={styles.railItem}>
+    <View style={styles.item}>
       <Pressable
         onPress={onPress}
-        accessibilityLabel={label}
+        accessibilityLabel={a11yLabel}
+        accessibilityRole="button"
         accessibilityState={{ selected: filled }}
         style={({ hovered }) => [
-          compact ? styles.actionBtnCompact : styles.circleBtn,
-          hovered && !filled && styles.circleBtnHover,
-          filled && styles.circleBtnFilled,
+          compact ? styles.btnCompact : styles.btnWide,
+          glassSurface(isDark, 'subtle'),
+          hovered && !filled && styles.btnHover,
+          filled && styles.btnFilled,
         ]}
         hitSlop={6}
       >
         <Icon
           name={icon}
-          size={compact ? 20 : 18}
+          size={compact ? 18 : 19}
           color={filled ? theme.colors.onPrimary : theme.colors.text}
           filled={filled}
         />
       </Pressable>
-      <Text
-        style={[
-          styles.railLabel,
-          compact && styles.railLabelCompact,
-          mono && styles.railLabelMono,
-        ]}
-      >
-        {label}
-      </Text>
+      <Text style={[styles.label, filled && styles.labelActive]}>{label}</Text>
     </View>
   );
 });
@@ -122,57 +149,57 @@ const styles = StyleSheet.create((theme) => ({
     justifyContent: 'flex-end',
     alignItems: 'center',
     gap: 12,
-    paddingBottom: 4,
+    paddingBottom: 6,
   },
   railFloating: {
     position: 'absolute',
-    right: 6,
-    bottom: 12,
+    right: 14,
+    bottom: 18,
     alignItems: 'center',
-    gap: 10,
+    gap: 9,
   },
-  railItem: {
+  item: {
+    minWidth: 46,
     alignItems: 'center',
-    gap: 2,
+    gap: 3,
   },
-  actionBtnCompact: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  circleBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+  btnCompact: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surface,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.glassCard,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  circleBtnHover: {
-    backgroundColor: theme.colors.surfaceVariant,
-    borderColor: theme.colors.outline,
+  btnWide: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    borderWidth: 1,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.glassCard,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  circleBtnFilled: {
+  btnHover: {
+    backgroundColor: theme.colors.glassCardStrong,
+    borderColor: theme.colors.glassBorderStrong,
+  },
+  btnFilled: {
     backgroundColor: theme.colors.primary,
     borderColor: theme.colors.primary,
   },
-  railLabel: {
+  label: {
     fontFamily: theme.fonts.body,
-    fontSize: 11,
-    lineHeight: 14,
+    fontSize: 10,
+    lineHeight: 13,
     fontWeight: '500',
     color: theme.colors.textSecondary,
   },
-  railLabelCompact: {
-    fontSize: 10,
-    lineHeight: 12,
-  },
-  railLabelMono: {
-    fontFamily: theme.fonts.mono,
-    fontVariant: ['tabular-nums'],
+  labelActive: {
+    color: theme.colors.text,
+    fontWeight: '600',
   },
 }));

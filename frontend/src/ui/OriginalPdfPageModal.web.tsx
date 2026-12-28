@@ -12,7 +12,11 @@ import {
 import { getPdfBlobDetailed } from '../pdf/pdfBlobStore.web';
 import { raceWithTeardown } from '../pdf/streamExtract';
 import { clampPdfRenderScale, isValidBitmapDimensions } from '../pdf/renderScale';
+import { useSelector } from '@legendapp/state/react';
+import { uiState$ } from '../state/uiState';
+import { glassSurface } from './glass';
 import { Icon } from './Icon';
+import { resolveEffectiveDark } from './themeUtils';
 import type { OriginalPdfPageModalProps } from './OriginalPdfPageModal';
 
 const ZOOM_PRESETS = [1, 1.5, 2] as const;
@@ -38,6 +42,8 @@ export function OriginalPdfPageModal({
   onClose,
 }: OriginalPdfPageModalProps) {
   const { theme } = useUnistyles();
+  const themeMode = useSelector(uiState$.themeMode);
+  const isDark = resolveEffectiveDark(themeMode);
 
   const [viewerState, setViewerState] = useState<ViewerState>({ status: 'loading' });
   const [pageNumber, setPageNumber] = useState(Math.max(1, initialPageIndex + 1));
@@ -278,7 +284,7 @@ export function OriginalPdfPageModal({
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <View style={styles.backdrop}>
-        <View style={styles.dialog}>
+        <View style={[styles.dialog, glassSurface(isDark, 'modal')]}>
           {/* Header */}
           <View style={styles.header}>
             <View style={styles.headerText}>
@@ -453,9 +459,9 @@ const styles = StyleSheet.create((theme) => ({
     width: '100%',
     maxWidth: 820,
     height: '88%',
-    backgroundColor: theme.colors.surface,
+    backgroundColor: theme.colors.glassCardStrong,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
+    borderColor: theme.colors.glassBorder,
     borderRadius: theme.radius.xl,
     overflow: 'hidden',
     flexDirection: 'column',
@@ -468,7 +474,7 @@ const styles = StyleSheet.create((theme) => ({
     paddingHorizontal: 18,
     paddingVertical: 14,
     borderBottomWidth: 1,
-    borderBottomColor: theme.colors.outlineVariant,
+    borderBottomColor: theme.colors.glassBorder,
   },
   headerText: {
     flex: 1,
@@ -492,7 +498,8 @@ const styles = StyleSheet.create((theme) => ({
     height: 34,
     borderRadius: 17,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.surfaceVariant,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -505,7 +512,7 @@ const styles = StyleSheet.create((theme) => ({
     paddingHorizontal: 18,
     paddingVertical: 10,
     borderBottomWidth: 1,
-    borderBottomColor: theme.colors.outlineVariant,
+    borderBottomColor: theme.colors.glassBorder,
     backgroundColor: theme.colors.surfaceVariant,
   },
   navCluster: {
@@ -518,8 +525,8 @@ const styles = StyleSheet.create((theme) => ({
     height: 32,
     borderRadius: 16,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surface,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.surfaceVariant,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -548,8 +555,8 @@ const styles = StyleSheet.create((theme) => ({
     paddingVertical: 5,
     borderRadius: theme.radius.full,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surface,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.surfaceVariant,
   },
   zoomChipActive: {
     backgroundColor: theme.colors.primary,
@@ -636,8 +643,8 @@ const styles = StyleSheet.create((theme) => ({
     paddingHorizontal: 18,
     paddingVertical: 10,
     borderTopWidth: 1,
-    borderTopColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surface,
+    borderTopColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.glassHeader,
   },
   footerHint: {
     fontFamily: theme.fonts.mono,

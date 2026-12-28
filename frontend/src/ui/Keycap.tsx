@@ -2,14 +2,7 @@ import React, { memo } from 'react';
 import { Text, View } from 'react-native';
 import { StyleSheet } from 'react-native-unistyles';
 
-interface KeycapProps {
-  children: string;
-}
-
-/**
- * Crisp monochrome keycap badge used for desktop reader shortcuts.
- */
-export const Keycap = memo(function Keycap({ children }: KeycapProps) {
+export const Keycap = memo(function Keycap({ children }: { children: string }) {
   return (
     <View style={styles.cap}>
       <Text style={styles.text}>{children}</Text>
@@ -19,21 +12,15 @@ export const Keycap = memo(function Keycap({ children }: KeycapProps) {
 
 const styles = StyleSheet.create((theme) => ({
   cap: {
-    minWidth: 22,
+    minWidth: 20,
     height: 20,
     paddingHorizontal: 5,
     borderRadius: 5,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
-    backgroundColor: theme.colors.surface,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.surfaceVariant,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  text: {
-    fontFamily: theme.fonts.mono,
-    color: theme.colors.textSecondary,
-    fontSize: 10,
-    lineHeight: 12,
-    fontWeight: '500',
-  },
+  text: { fontFamily: theme.fonts.mono, color: theme.colors.textSecondary, fontSize: 10, lineHeight: 12, fontWeight: '500' },
 }));

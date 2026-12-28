@@ -1,16 +1,22 @@
 import React, { useEffect, useState } from 'react';
 import {
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useSelector } from '@legendapp/state/react';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import type { Slide } from '@scroll/contracts';
-import type { ActiveReaderChapter } from '../state/uiState';
+import { uiState$, type ActiveReaderChapter } from '../state/uiState';
+import { glassSurface } from './glass';
 import { Icon } from './Icon';
+import { resolveEffectiveDark } from './themeUtils';
 
 interface NoteSheetProps {
   visible: boolean;
@@ -30,6 +36,10 @@ export function NoteSheet({
   onClose,
 }: NoteSheetProps) {
   const { theme } = useUnistyles();
+  const insets = useSafeAreaInsets();
+  const themeMode = useSelector(uiState$.themeMode);
+  const isDark = resolveEffectiveDark(themeMode);
+
   const [text, setText] = useState(initialBody);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -73,14 +83,28 @@ export function NoteSheet({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.backdrop}>
+      <KeyboardAvoidingView
+        style={styles.backdrop}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      >
         <Pressable style={styles.backdropDismiss} onPress={onClose} />
-        <View style={styles.sheet}>
+        <View
+          style={[
+            styles.sheet,
+            { paddingBottom: Math.max(20, insets.bottom + 14) },
+            glassSurface(isDark, 'modal'),
+          ]}
+        >
           <View style={styles.sheetHeader}>
             <Text style={styles.sheetTitle} numberOfLines={1}>
               Note · {slideHeading}
             </Text>
-            <Pressable onPress={onClose} style={styles.closeBtn} hitSlop={8}>
+            <Pressable
+              onPress={onClose}
+              style={styles.closeBtn}
+              hitSlop={8}
+              accessibilityLabel="Close note editor"
+            >
               <Icon name="close" size={16} color={theme.colors.text} />
             </Pressable>
           </View>
@@ -92,7 +116,7 @@ export function NoteSheet({
               if (error) setError(null);
             }}
             placeholder="Capture one line in your own words…"
-            placeholderTextColor={theme.colors.textSecondary}
+            placeholderTextColor={theme.colors.textMuted}
             multiline
             maxLength={1000}
             autoFocus
@@ -123,7 +147,7 @@ export function NoteSheet({
             </Pressable>
           </View>
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
@@ -148,6 +172,10 @@ export function JumpSheet({
   onClose,
 }: JumpSheetProps) {
   const { theme } = useUnistyles();
+  const insets = useSafeAreaInsets();
+  const themeMode = useSelector(uiState$.themeMode);
+  const isDark = resolveEffectiveDark(themeMode);
+
   const [tab, setTab] = useState<'chapters' | 'grid'>(
     initialTab ?? (chapters.length > 0 ? 'chapters' : 'grid'),
   );
@@ -172,14 +200,28 @@ export function JumpSheet({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.backdrop}>
+      <KeyboardAvoidingView
+        style={styles.backdrop}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      >
         <Pressable style={styles.backdropDismiss} onPress={onClose} />
-        <View style={styles.jumpSheet}>
+        <View
+          style={[
+            styles.jumpSheet,
+            { paddingBottom: Math.max(20, insets.bottom + 14) },
+            glassSurface(isDark, 'modal'),
+          ]}
+        >
           <View style={styles.sheetHeader}>
             <Text style={styles.sheetTitle}>
               Navigate ({slides.length} slides)
             </Text>
-            <Pressable onPress={onClose} style={styles.closeBtn} hitSlop={8}>
+            <Pressable
+              onPress={onClose}
+              style={styles.closeBtn}
+              hitSlop={8}
+              accessibilityLabel="Close slide navigator"
+            >
               <Icon name="close" size={16} color={theme.colors.text} />
             </Pressable>
           </View>
@@ -209,7 +251,7 @@ export function JumpSheet({
               onChangeText={(v) => setJumpInput(v.replace(/[^0-9]/g, ''))}
               onSubmitEditing={handleGoToSlide}
               placeholder={`Go to slide 1–${slides.length}`}
-              placeholderTextColor={theme.colors.textSecondary}
+              placeholderTextColor={theme.colors.textMuted}
               keyboardType="number-pad"
               returnKeyType="go"
               style={styles.jumpInput}
@@ -283,18 +325,20 @@ export function JumpSheet({
             </ScrollView>
           )}
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
 
 export function ToastBanner({ message }: { message: string | null }) {
+  const themeMode = useSelector(uiState$.themeMode);
+  const isDark = resolveEffectiveDark(themeMode);
   if (!message) {
     return null;
   }
   return (
     <View style={styles.toastWrap} pointerEvents="none">
-      <View style={styles.toast}>
+      <View style={[styles.toast, glassSurface(isDark, 'bar')]}>
         <Text style={styles.toastText}>{message}</Text>
       </View>
     </View>
@@ -306,7 +350,7 @@ const styles = StyleSheet.create((theme) => ({
     flex: 1,
     justifyContent: 'flex-end',
     alignItems: 'center',
-    backgroundColor: 'rgba(0,0,0,0.28)',
+    backgroundColor: 'rgba(0,0,0,0.34)',
   },
   backdropDismiss: {
     flex: 1,
@@ -314,40 +358,44 @@ const styles = StyleSheet.create((theme) => ({
   },
   sheet: {
     width: '100%',
-    maxWidth: 420,
-    backgroundColor: theme.colors.surface,
+    maxWidth: 440,
+    backgroundColor: theme.colors.glassCardStrong,
     borderTopWidth: 1,
-    borderTopColor: theme.colors.outlineVariant,
-    borderTopLeftRadius: theme.radius.xl,
-    borderTopRightRadius: theme.radius.xl,
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+    borderColor: theme.colors.glassBorder,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
     padding: theme.spacing.lg,
     gap: theme.spacing.md,
   },
   jumpSheet: {
     width: '100%',
-    maxWidth: 460,
-    maxHeight: '72%',
-    backgroundColor: theme.colors.surface,
+    maxWidth: 480,
+    maxHeight: '76%',
+    backgroundColor: theme.colors.glassCardStrong,
     borderTopWidth: 1,
-    borderTopColor: theme.colors.outlineVariant,
-    borderTopLeftRadius: theme.radius.xl,
-    borderTopRightRadius: theme.radius.xl,
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+    borderColor: theme.colors.glassBorder,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
     padding: theme.spacing.lg,
     gap: 12,
   },
   jumpTabs: {
     flexDirection: 'row',
-    gap: 6,
-    padding: 3,
-    borderRadius: 10,
+    gap: 4,
+    padding: 4,
+    borderRadius: 12,
     backgroundColor: theme.colors.surfaceVariant,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
+    borderColor: theme.colors.glassBorder,
   },
   jumpTab: {
     flex: 1,
     paddingVertical: 7,
-    borderRadius: 7,
+    borderRadius: 8,
     alignItems: 'center',
   },
   jumpTabActive: {
@@ -370,20 +418,20 @@ const styles = StyleSheet.create((theme) => ({
   },
   jumpInput: {
     flex: 1,
-    height: 36,
+    height: 38,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
+    borderColor: theme.colors.glassBorder,
     backgroundColor: theme.colors.surfaceVariant,
-    borderRadius: 8,
+    borderRadius: 10,
     paddingHorizontal: 12,
     fontFamily: theme.fonts.mono,
     fontSize: 13,
     color: theme.colors.text,
   },
   jumpGoBtn: {
-    height: 36,
+    height: 38,
     paddingHorizontal: 16,
-    borderRadius: 8,
+    borderRadius: 10,
     backgroundColor: theme.colors.primary,
     alignItems: 'center',
     justifyContent: 'center',
@@ -400,9 +448,9 @@ const styles = StyleSheet.create((theme) => ({
   },
   chapterRow: {
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
+    borderColor: theme.colors.glassBorder,
     backgroundColor: theme.colors.surfaceVariant,
-    borderRadius: 8,
+    borderRadius: 12,
     paddingHorizontal: 12,
     paddingVertical: 10,
     gap: 2,
@@ -448,7 +496,8 @@ const styles = StyleSheet.create((theme) => ({
     height: 32,
     borderRadius: 16,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.surfaceVariant,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -456,9 +505,9 @@ const styles = StyleSheet.create((theme) => ({
     minHeight: 108,
     maxHeight: 200,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
+    borderColor: theme.colors.glassBorder,
     backgroundColor: theme.colors.surfaceVariant,
-    borderRadius: theme.radius.DEFAULT,
+    borderRadius: 12,
     padding: theme.spacing.md,
     fontFamily: theme.fonts.body,
     color: theme.colors.text,
@@ -473,7 +522,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   charCount: {
     fontFamily: theme.fonts.mono,
-    color: theme.colors.textSecondary,
+    color: theme.colors.textMuted,
     fontSize: 12,
     fontVariant: ['tabular-nums'],
   },
@@ -502,7 +551,8 @@ const styles = StyleSheet.create((theme) => ({
   },
   secondaryBtn: {
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
+    borderColor: theme.colors.glassBorderStrong,
+    backgroundColor: theme.colors.surfaceVariant,
     borderRadius: theme.radius.full,
     paddingVertical: 12,
     paddingHorizontal: theme.spacing.md,
@@ -521,12 +571,12 @@ const styles = StyleSheet.create((theme) => ({
     paddingBottom: theme.spacing.md,
   },
   gridCell: {
-    width: 60,
-    height: 52,
+    width: 62,
+    height: 54,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
+    borderColor: theme.colors.glassBorder,
     backgroundColor: theme.colors.surfaceVariant,
-    borderRadius: theme.radius.DEFAULT,
+    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 2,
@@ -557,13 +607,15 @@ const styles = StyleSheet.create((theme) => ({
   },
   toastWrap: {
     position: 'absolute',
-    bottom: 72,
+    bottom: 84,
     left: 0,
     right: 0,
     alignItems: 'center',
   },
   toast: {
     backgroundColor: theme.colors.primary,
+    borderWidth: 1,
+    borderColor: theme.colors.glassBorderStrong,
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderRadius: theme.radius.full,

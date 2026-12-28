@@ -1,20 +1,27 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useSelector } from '@legendapp/state/react';
 import { StyleSheet, useUnistyles } from 'react-native-unistyles';
 import {
   searchSlides,
   splitHighlightSegments,
   type SearchResultItem,
 } from '../search/searchSlides';
+import { uiState$ } from '../state/uiState';
 import type { FeedSlideItem } from '../storage/types';
+import { glassSurface } from './glass';
 import { Icon } from './Icon';
+import { resolveEffectiveDark } from './themeUtils';
 
 interface SearchSheetProps {
   visible: boolean;
@@ -27,8 +34,7 @@ interface SearchSheetProps {
 }
 
 /**
- * Monochrome full-text search sheet for slides and attached notes.
- * Supports toggling between the active PDF and the entire offline library.
+ * Monochrome frosted-glass full-text search sheet for slides and attached notes.
  */
 export function SearchSheet({
   visible,
@@ -40,6 +46,10 @@ export function SearchSheet({
   onClose,
 }: SearchSheetProps) {
   const { theme } = useUnistyles();
+  const insets = useSafeAreaInsets();
+  const themeMode = useSelector(uiState$.themeMode);
+  const isDark = resolveEffectiveDark(themeMode);
+
   const [query, setQuery] = useState('');
   const [scopeCurrentOnly, setScopeCurrentOnly] = useState(Boolean(scopeDocumentId));
 
@@ -60,9 +70,18 @@ export function SearchSheet({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.backdrop}>
+      <KeyboardAvoidingView
+        style={styles.backdrop}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      >
         <Pressable style={styles.dismiss} onPress={onClose} />
-        <View style={styles.sheet}>
+        <View
+          style={[
+            styles.sheet,
+            { paddingBottom: Math.max(20, insets.bottom + 14) },
+            glassSurface(isDark, 'modal'),
+          ]}
+        >
           <View style={styles.header}>
             <Text style={styles.title}>Search slides & notes</Text>
             <Pressable
@@ -76,17 +95,17 @@ export function SearchSheet({
           </View>
 
           <View style={styles.inputRow}>
-            <Icon name="search" size={16} color={theme.colors.textSecondary} />
+            <Icon name="search" size={16} color={theme.colors.textMuted} />
             <TextInput
               value={query}
               onChangeText={setQuery}
               placeholder="Search words, phrases, or notes…"
-              placeholderTextColor={theme.colors.textSecondary}
+              placeholderTextColor={theme.colors.textMuted}
               autoFocus
               style={styles.input}
             />
             {query.length > 0 ? (
-              <Pressable onPress={() => setQuery('')} hitSlop={8}>
+              <Pressable onPress={() => setQuery('')} hitSlop={8} accessibilityLabel="Clear search">
                 <Icon name="close" size={14} color={theme.colors.textSecondary} />
               </Pressable>
             ) : null}
@@ -163,7 +182,7 @@ export function SearchSheet({
             )}
           </ScrollView>
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
@@ -198,13 +217,15 @@ const styles = StyleSheet.create((theme) => ({
   },
   sheet: {
     width: '100%',
-    maxWidth: 460,
-    maxHeight: '78%',
-    backgroundColor: theme.colors.surface,
+    maxWidth: 480,
+    maxHeight: '80%',
+    backgroundColor: theme.colors.glassCardStrong,
     borderTopWidth: 1,
-    borderTopColor: theme.colors.outlineVariant,
-    borderTopLeftRadius: theme.radius.xl,
-    borderTopRightRadius: theme.radius.xl,
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+    borderColor: theme.colors.glassBorder,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
     padding: theme.spacing.lg,
     gap: 12,
   },
@@ -225,7 +246,8 @@ const styles = StyleSheet.create((theme) => ({
     height: 32,
     borderRadius: 16,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.surfaceVariant,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -234,11 +256,11 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: 'center',
     gap: 8,
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
+    borderColor: theme.colors.glassBorder,
     backgroundColor: theme.colors.surfaceVariant,
-    borderRadius: 8,
+    borderRadius: 12,
     paddingHorizontal: 12,
-    height: 40,
+    height: 42,
   },
   input: {
     flex: 1,
@@ -254,11 +276,11 @@ const styles = StyleSheet.create((theme) => ({
   scopeChip: {
     maxWidth: '62%',
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
+    borderColor: theme.colors.glassBorder,
     borderRadius: theme.radius.full,
     paddingHorizontal: 12,
     paddingVertical: 5,
-    backgroundColor: theme.colors.surface,
+    backgroundColor: theme.colors.surfaceVariant,
   },
   scopeChipActive: {
     backgroundColor: theme.colors.primary,
@@ -286,9 +308,9 @@ const styles = StyleSheet.create((theme) => ({
   },
   resultCard: {
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
+    borderColor: theme.colors.glassBorder,
     backgroundColor: theme.colors.surfaceVariant,
-    borderRadius: theme.radius.md,
+    borderRadius: 12,
     padding: 12,
     gap: 4,
   },
@@ -301,7 +323,7 @@ const styles = StyleSheet.create((theme) => ({
   resultDoc: {
     flex: 1,
     fontFamily: theme.fonts.body,
-    color: theme.colors.textSecondary,
+    color: theme.colors.textMuted,
     fontSize: 11,
     fontWeight: '500',
   },

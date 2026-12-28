@@ -1,13 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useSelector } from '@legendapp/state/react';
 import { StyleSheet } from 'react-native-unistyles';
 import type { DocumentMeta, Slide } from '@scroll/contracts';
 import type { DocumentRevision } from '../../src/reader/pagination/paginationEngine';
+import { uiState$ } from '../../src/state/uiState';
 import { scrollRepository } from '../../src/storage/repository';
 import type { FeedSlideItem } from '../../src/storage/types';
+import { glassSurface } from '../../src/ui/glass';
 import { ReelFeed } from '../../src/ui/ReelFeed';
 import { ResponsiveShell } from '../../src/ui/ResponsiveShell';
+import { resolveEffectiveDark } from '../../src/ui/themeUtils';
 
 type ReaderLoadState =
   | { kind: 'loading' }
@@ -24,6 +28,8 @@ export default function ReaderScreen() {
     slide?: string;
   }>();
   const router = useRouter();
+  const themeMode = useSelector(uiState$.themeMode);
+  const isDark = resolveEffectiveDark(themeMode);
 
   const [loadState, setLoadState] = useState<ReaderLoadState>({ kind: 'loading' });
   const [reloadSeq, setReloadSeq] = useState(0);
@@ -161,56 +167,77 @@ export default function ReaderScreen() {
     <ResponsiveShell activeNav="reels" variant="stage">
       {loadState.kind === 'loading' ? (
         <View style={styles.centered}>
-          <Text style={styles.status}>Loading…</Text>
+          <View style={[styles.card, glassSurface(isDark, 'card')]}>
+            <Text style={styles.status}>Loading document…</Text>
+          </View>
         </View>
       ) : loadState.kind === 'parsing' ? (
         <View style={styles.centered}>
-          <Text style={styles.status}>Still converting “{loadState.doc.title}”…</Text>
-          <View style={styles.actions}>
-            <Pressable onPress={retryLoad} style={styles.backBtn}>
-              <Text style={styles.backBtnText}>Refresh</Text>
-            </Pressable>
-            <Pressable onPress={goLibrary} style={styles.backBtn}>
-              <Text style={styles.backBtnText}>Back to Library</Text>
-            </Pressable>
+          <View style={[styles.card, glassSurface(isDark, 'card')]}>
+            <Text style={styles.cardTitle}>Still converting</Text>
+            <Text style={styles.status}>
+              “{loadState.doc.title}” is still being processed locally.
+            </Text>
+            <View style={styles.actions}>
+              <Pressable onPress={retryLoad} style={styles.primaryBtn}>
+                <Text style={styles.primaryBtnText}>Refresh</Text>
+              </Pressable>
+              <Pressable onPress={goLibrary} style={styles.backBtn}>
+                <Text style={styles.backBtnText}>Back to Library</Text>
+              </Pressable>
+            </View>
           </View>
         </View>
       ) : loadState.kind === 'failed' ? (
         <View style={styles.centered}>
-          <Text style={styles.status}>
-            {loadState.doc.errorMessage || 'Document conversion failed.'}
-          </Text>
-          <Pressable onPress={goLibrary} style={styles.backBtn}>
-            <Text style={styles.backBtnText}>Back to Library</Text>
-          </Pressable>
+          <View style={[styles.card, glassSurface(isDark, 'card')]}>
+            <Text style={styles.cardTitle}>Conversion failed</Text>
+            <Text style={styles.status}>
+              {loadState.doc.errorMessage || 'Document conversion failed.'}
+            </Text>
+            <Pressable onPress={goLibrary} style={styles.primaryBtn}>
+              <Text style={styles.primaryBtnText}>Back to Library</Text>
+            </Pressable>
+          </View>
         </View>
       ) : loadState.kind === 'incomplete' ? (
         <View style={styles.centered}>
-          <Text style={styles.status}>
-            No published slides found for this document. Re-convert from Library.
-          </Text>
-          <Pressable onPress={goLibrary} style={styles.backBtn}>
-            <Text style={styles.backBtnText}>Back to Library</Text>
-          </Pressable>
+          <View style={[styles.card, glassSurface(isDark, 'card')]}>
+            <Text style={styles.cardTitle}>No slides ready</Text>
+            <Text style={styles.status}>
+              No published slides found for this document. Re-convert from Library.
+            </Text>
+            <Pressable onPress={goLibrary} style={styles.primaryBtn}>
+              <Text style={styles.primaryBtnText}>Back to Library</Text>
+            </Pressable>
+          </View>
         </View>
       ) : loadState.kind === 'storage_error' ? (
         <View style={styles.centered}>
-          <Text style={styles.status}>Storage error: {loadState.message}</Text>
-          <View style={styles.actions}>
-            <Pressable onPress={retryLoad} style={styles.backBtn}>
-              <Text style={styles.backBtnText}>Retry</Text>
-            </Pressable>
-            <Pressable onPress={goLibrary} style={styles.backBtn}>
-              <Text style={styles.backBtnText}>Back to Library</Text>
-            </Pressable>
+          <View style={[styles.card, glassSurface(isDark, 'card')]}>
+            <Text style={styles.cardTitle}>Storage error</Text>
+            <Text style={styles.status}>{loadState.message}</Text>
+            <View style={styles.actions}>
+              <Pressable onPress={retryLoad} style={styles.primaryBtn}>
+                <Text style={styles.primaryBtnText}>Retry</Text>
+              </Pressable>
+              <Pressable onPress={goLibrary} style={styles.backBtn}>
+                <Text style={styles.backBtnText}>Back to Library</Text>
+              </Pressable>
+            </View>
           </View>
         </View>
       ) : loadState.kind === 'missing' || !doc ? (
         <View style={styles.centered}>
-          <Text style={styles.status}>Document not found</Text>
-          <Pressable onPress={goLibrary} style={styles.backBtn}>
-            <Text style={styles.backBtnText}>Back to Library</Text>
-          </Pressable>
+          <View style={[styles.card, glassSurface(isDark, 'card')]}>
+            <Text style={styles.cardTitle}>Document not found</Text>
+            <Text style={styles.status}>
+              It may have been removed from local storage.
+            </Text>
+            <Pressable onPress={goLibrary} style={styles.primaryBtn}>
+              <Text style={styles.primaryBtnText}>Back to Library</Text>
+            </Pressable>
+          </View>
         </View>
       ) : (
         <ReelFeed
@@ -240,24 +267,55 @@ const styles = StyleSheet.create((theme) => ({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 16,
+    padding: 20,
+  },
+  card: {
+    width: '100%',
+    maxWidth: 420,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: theme.colors.glassBorder,
+    backgroundColor: theme.colors.glassCard,
     padding: 24,
+    alignItems: 'center',
+    gap: 14,
+  },
+  cardTitle: {
+    fontFamily: theme.fonts.display,
+    color: theme.colors.text,
+    fontSize: 26,
+    lineHeight: 30,
+    textAlign: 'center',
   },
   actions: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
     gap: 10,
   },
   status: {
     fontFamily: theme.fonts.body,
     color: theme.colors.textSecondary,
-    fontSize: 15,
-    fontWeight: '500',
+    fontSize: 14,
+    lineHeight: 20,
     textAlign: 'center',
-    maxWidth: 420,
+  },
+  primaryBtn: {
+    backgroundColor: theme.colors.primary,
+    borderRadius: theme.radius.full,
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+  },
+  primaryBtnText: {
+    fontFamily: theme.fonts.body,
+    color: theme.colors.onPrimary,
+    fontSize: 14,
+    fontWeight: '600',
   },
   backBtn: {
     borderWidth: 1,
-    borderColor: theme.colors.outlineVariant,
+    borderColor: theme.colors.glassBorderStrong,
+    backgroundColor: theme.colors.surfaceVariant,
     borderRadius: theme.radius.full,
     paddingHorizontal: 18,
     paddingVertical: 10,

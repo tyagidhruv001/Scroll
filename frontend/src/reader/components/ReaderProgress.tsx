@@ -2,7 +2,7 @@ import React, { memo } from 'react';
 import { View } from 'react-native';
 import { StyleSheet } from 'react-native-unistyles';
 
-export const PROGRESS_SEGMENTS = 6;
+export const PROGRESS_SEGMENTS = 7;
 
 export interface ReaderProgressProps {
   activeIndex: number;
@@ -10,50 +10,66 @@ export interface ReaderProgressProps {
   isWideHeader: boolean;
 }
 
+/**
+ * 7-segment story/reel progress indicator matching the Stitch Scroll Reader
+ * converted strictly to monochrome Black & White glass.
+ */
 export const ReaderProgress = memo(function ReaderProgress({
   activeIndex,
   totalCount,
   isWideHeader,
 }: ReaderProgressProps) {
-  const filledSegments =
+  const activeSeg =
     totalCount > 0
-      ? Math.max(1, Math.round(((activeIndex + 1) / totalCount) * PROGRESS_SEGMENTS))
-      : 0;
+      ? Math.min(PROGRESS_SEGMENTS - 1, Math.floor((activeIndex / Math.max(1, totalCount)) * PROGRESS_SEGMENTS))
+      : -1;
 
   return (
-    <View style={[styles.progressWrap, isWideHeader && styles.progressWidePad]}>
-      {Array.from({ length: PROGRESS_SEGMENTS }).map((_, idx) => (
-        <View
-          key={idx}
-          style={[
-            styles.progressSeg,
-            idx < filledSegments && styles.progressSegActive,
-          ]}
-        />
-      ))}
+    <View
+      style={[styles.wrap, isWideHeader && styles.wrapWide]}
+      accessibilityRole="progressbar"
+      accessibilityValue={{ min: 0, max: Math.max(1, totalCount), now: totalCount > 0 ? activeIndex + 1 : 0 }}
+    >
+      {Array.from({ length: PROGRESS_SEGMENTS }).map((_, idx) => {
+        const isDone = idx < activeSeg;
+        const isCurrent = idx === activeSeg;
+        return (
+          <View
+            key={idx}
+            style={[
+              styles.seg,
+              isDone && styles.segDone,
+              isCurrent && styles.segCurrent,
+            ]}
+          />
+        );
+      })}
     </View>
   );
 });
 
 const styles = StyleSheet.create((theme) => ({
-  progressWrap: {
+  wrap: {
     flexDirection: 'row',
-    paddingHorizontal: 12,
-    paddingTop: 4,
-    paddingBottom: 0,
-    gap: 3,
-    backgroundColor: theme.colors.canvas,
+    paddingHorizontal: 16,
+    paddingTop: 8,
+    paddingBottom: 2,
+    gap: 5,
+    backgroundColor: 'transparent',
   },
-  progressWidePad: {
+  wrapWide: {
     paddingHorizontal: 24,
   },
-  progressSeg: {
+  seg: {
     flex: 1,
-    height: 2,
-    borderRadius: 2,
-    backgroundColor: theme.colors.surfaceContainer,
+    height: 3.5,
+    borderRadius: 9999,
+    backgroundColor: theme.colors.surfaceContainerHigh,
   },
-  progressSegActive: {
+  segDone: {
+    backgroundColor: theme.colors.textSecondary,
+  },
+  segCurrent: {
     backgroundColor: theme.colors.primary,
   },
 }));
