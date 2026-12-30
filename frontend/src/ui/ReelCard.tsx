@@ -662,7 +662,12 @@ const StructuredBody = memo(function StructuredBody({
             </View>
           );
         }
-        const isTable = lines.some((l) => l.includes('|') || l.includes('\t'));
+        const isTable = lines.some((l) => {
+          if (/(?:\|[a-z0-9_+\-*/()\s]{1,18}\|\s*[=<>≤≥≠≈]|[=<>≤≥≠≈]\s*\|[a-z0-9_+\-*/()\s]{1,18}\||\b[PQ]\s*\([^()]+\|[^()]+\))/i.test(l)) {
+            return false;
+          }
+          return l.includes(' | ') || l.split('|').length >= 3 || l.includes('\t');
+        });
         const isEquation =
           lines.length === 1 &&
           block.length <= 120 &&
@@ -689,19 +694,26 @@ const StructuredBody = memo(function StructuredBody({
           );
         }
         if (lines.length >= 2) {
-          const compactLh = Math.max(20, lineHeight - 5);
-          return (
-            <View key={idx} style={styles.compactStack}>
-              {lines.map((line, li) => (
-                <Text
-                  key={li}
-                  style={[styles.body, { color, fontSize: Math.max(14, fontSize - 2), lineHeight: compactLh }]}
-                >
-                  {line}
-                </Text>
-              ))}
-            </View>
+          const looksLikeToc = lines.every((l) =>
+            /(?:\s·\s(?:\d{1,5}|[ivxlcdm]{1,6})|(?:\.\s*){3,}(?:\d{1,5}|[ivxlcdm]{1,6})|,\s*\d{1,5}|\s+(?:\d{1,5}|[ivxlcdm]{1,6}))\s*$/i.test(
+              l.trim(),
+            ),
           );
+          if (looksLikeToc) {
+            const compactLh = Math.max(20, lineHeight - 5);
+            return (
+              <View key={idx} style={styles.compactStack}>
+                {lines.map((line, li) => (
+                  <Text
+                    key={li}
+                    style={[styles.body, { color, fontSize: Math.max(14, fontSize - 2), lineHeight: compactLh }]}
+                  >
+                    {line}
+                  </Text>
+                ))}
+              </View>
+            );
+          }
         }
         return (
           <Text key={idx} style={[styles.body, { color, fontSize, lineHeight }]}>

@@ -8,6 +8,9 @@ export interface RawTextBlock {
   height: number;
   fontSize: number;
   isBold?: boolean;
+  isItalic?: boolean;
+  /** True when line breaks are structurally meaningful (poetry, verse, lyrics, addresses, code). */
+  preserveLineBreaks?: boolean;
 }
 
 export interface RawPageInput {
@@ -53,6 +56,8 @@ export interface HeadingBlock extends BlockSourceMeta {
 export interface ParagraphBlock extends BlockSourceMeta {
   type: 'paragraph';
   text: string;
+  /** True when line breaks must be preserved rather than reflowed into prose. */
+  preserveLineBreaks?: boolean;
   blockIndex: number;
 }
 

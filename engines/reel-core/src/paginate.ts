@@ -57,7 +57,7 @@ type BodySegment = (
   | { kind: 'equation'; text: string }
   | { kind: 'mono'; lines: string[] }
   | { kind: 'compact'; lines: string[] }
-  | { kind: 'paragraph'; text: string }
+  | { kind: 'paragraph'; text: string; preserveLineBreaks?: boolean }
 ) & { meta?: BlockSourceMeta };
 
 const BLOCK_GAP_LINES = 0.45;
@@ -67,20 +67,47 @@ const MONO_LINE_SCALE = 0.92;
 const HEADING_MIN_TAIL_LINES = 2.2;
 const CHAPTER_FLUSH_FILL_RATIO = 0.55;
 
-export function countWrappedLines(text: string, charsPerLine: number): number {
-  const cpl = Math.max(8, Math.floor(charsPerLine));
-  const words = text.trim().split(/\s+/).filter(Boolean);
+function isWideGlyph(code: number): boolean {
+  return (
+    (code >= 0x1100 && code <= 0x115f) ||
+    (code >= 0x2e80 && code <= 0x9fff) ||
+    (code >= 0xac00 && code <= 0xd7af) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6)
+  );
+}
+
+function visualWidth(str: string): number {
+  let width = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      width += 1.5;
+      i += 1;
+    } else if (isWideGlyph(code)) {
+      width += 1.85;
+    } else {
+      width += 1;
+    }
+  }
+  return width;
+}
+
+function countSingleLineWrapped(line: string, cpl: number): number {
+  const words = line.trim().split(/\s+/).filter(Boolean);
   if (words.length === 0) {
     return 0;
   }
   let lines = 1;
   let col = 0;
   for (const word of words) {
-    const wLen = word.length;
+    const wLen = visualWidth(word);
     if (col === 0) {
       if (wLen > cpl) {
-        lines += Math.floor((wLen - 1) / cpl);
-        col = ((wLen - 1) % cpl) + 1;
+        const extra = Math.ceil(wLen / cpl) - 1;
+        lines += extra;
+        col = wLen - extra * cpl;
       } else {
         col = wLen;
       }
@@ -89,14 +116,33 @@ export function countWrappedLines(text: string, charsPerLine: number): number {
     } else {
       lines += 1;
       if (wLen > cpl) {
-        lines += Math.floor((wLen - 1) / cpl);
-        col = ((wLen - 1) % cpl) + 1;
+        const extra = Math.ceil(wLen / cpl) - 1;
+        lines += extra;
+        col = wLen - extra * cpl;
       } else {
         col = wLen;
       }
     }
   }
   return lines;
+}
+
+export function countWrappedLines(text: string, charsPerLine: number): number {
+  const cpl = Math.max(8, Math.floor(charsPerLine));
+  if (!text.includes('\n')) {
+    return countSingleLineWrapped(text, cpl);
+  }
+  const hardLines = text.split('\n');
+  let total = 0;
+  for (const rawLine of hardLines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0) {
+      total += 0.6;
+    } else {
+      total += countSingleLineWrapped(trimmed, cpl);
+    }
+  }
+  return Math.ceil(total);
 }
 
 /**
@@ -168,7 +214,12 @@ function segmentsFromStructuredBlocks(
         });
         break;
       case 'paragraph':
-        out.push({ kind: 'paragraph', text: normalizeUnicodeHyphens(block.text), meta });
+        out.push({
+          kind: 'paragraph',
+          text: normalizeUnicodeHyphens(block.text),
+          ...(block.preserveLineBreaks ? { preserveLineBreaks: true } : {}),
+          meta,
+        });
         break;
       case 'image':
         break;
@@ -221,7 +272,16 @@ function parseBodySegments(rawBody: string): BodySegment[] {
       continue;
     }
     if (lines.length >= 2) {
-      segments.push({ kind: 'compact', lines });
+      const looksLikeToc = lines.every((l) =>
+        /(?:\s·\s(?:\d{1,5}|[ivxlcdm]{1,6})|(?:\.\s*){3,}(?:\d{1,5}|[ivxlcdm]{1,6})|,\s*\d{1,5}|\s+(?:\d{1,5}|[ivxlcdm]{1,6}))\s*$/i.test(
+          l.trim(),
+        ),
+      );
+      if (looksLikeToc) {
+        segments.push({ kind: 'compact', lines });
+      } else {
+        segments.push({ kind: 'paragraph', text: lines.join('\n'), preserveLineBreaks: true });
+      }
       continue;
     }
     segments.push({ kind: 'paragraph', text: chunk });
@@ -320,6 +380,7 @@ function segmentToContentBlock(
         ...sharedMeta,
         type: 'paragraph',
         text: seg.text,
+        ...(seg.preserveLineBreaks ? { preserveLineBreaks: true } : {}),
       };
   }
 }
@@ -599,6 +660,41 @@ export function repaginateSlidesForViewport<T extends PaginatableSlide>(
       return;
     }
 
+    if (seg.kind === 'paragraph' && seg.preserveLineBreaks) {
+      let remainingLines = seg.text.split('\n').filter((l) => l.length > 0);
+      while (remainingLines.length > 0) {
+        const gap = curSegments.length > 0 ? BLOCK_GAP_LINES : 0;
+        const room = maxLines - curUsedLines - gap;
+        if (hasBuffer() && room < 1.8) {
+          flush();
+          continue;
+        }
+        const { head, rest } = splitLinesSegmentToFit(remainingLines, room, cpl, 1, 0);
+        if (head.length === 0) {
+          if (hasBuffer()) {
+            flush();
+            continue;
+          }
+          head.push(remainingLines[0]!);
+          rest.splice(0, 1);
+        }
+        trackSource(source, sourceIndex);
+        const pieceSeg: BodySegment = {
+          kind: 'paragraph',
+          text: head.join('\n'),
+          preserveLineBreaks: true,
+          meta: seg.meta,
+        };
+        curSegments.push(pieceSeg);
+        curUsedLines += gap + estimateSegmentLines(pieceSeg, cpl);
+        remainingLines = rest;
+        if (remainingLines.length > 0) {
+          flush();
+        }
+      }
+      return;
+    }
+
     if (seg.kind === 'paragraph' || seg.kind === 'quote') {
       let remainingText = seg.text;
       while (remainingText) {
@@ -822,10 +918,12 @@ export function repaginateSlidesForViewport<T extends PaginatableSlide>(
       if (
         lastSeg &&
         lastSeg.kind === 'paragraph' &&
+        !lastSeg.preserveLineBreaks &&
+        !nextSeg.preserveLineBreaks &&
         isUnfinishedParagraphEnd(lastSeg.text) &&
         isContinuationParagraphStart(nextSeg.text)
       ) {
-        const joinHyphen = /[a-z]-$/.test(lastSeg.text) && /^[a-z]/.test(nextSeg.text);
+        const joinHyphen = /\p{Ll}-$/u.test(lastSeg.text) && /^\p{Ll}/u.test(nextSeg.text);
         const mergedText = joinHyphen
           ? `${lastSeg.text.slice(0, -1)}${nextSeg.text}`
           : `${lastSeg.text} ${nextSeg.text}`;

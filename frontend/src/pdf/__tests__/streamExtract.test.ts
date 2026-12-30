@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SLIDE_EXTRACTION_VERSION, SLIDE_LAYOUT_VERSION } from '@scroll/contracts';
 import {
   runStreamingPdfExtraction,
   type StreamPageLike,
@@ -95,8 +96,8 @@ describe('runStreamingPdfExtraction (F01–F03)', () => {
       expect(res.truncated).toBe(true);
       expect(res.truncationKind).toBe('text-items');
       expect(res.slides[0]?.blocks?.length).toBeGreaterThan(0);
-      expect(res.slides[0]?.extractionVersion).toBe(1);
-      expect(res.slides[0]?.layoutVersion).toBe(1);
+      expect(res.slides[0]?.extractionVersion).toBe(SLIDE_EXTRACTION_VERSION);
+      expect(res.slides[0]?.layoutVersion).toBe(SLIDE_LAYOUT_VERSION);
       const joined = res.slides.map((s) => s.body).join(' ');
       expect(joined).toContain('Alpha');
       expect(joined).toContain('Beta');
@@ -215,5 +216,77 @@ describe('runStreamingPdfExtraction (F01–F03)', () => {
     expect(readerCanceled).toBeGreaterThanOrEqual(1);
     expect(rangeAborted).toBeGreaterThanOrEqual(1);
     expect(destroyed).toBe(1);
+  });
+
+  it('truncates safely without splitting UTF-16 surrogate pairs', async () => {
+    const emojiRun = 'Hello 😀😃😄 world';
+    const page = makeStreamingPage([[makeItem(emojiRun, 40, 700, 120, 12)]]);
+    const res = await runStreamingPdfExtraction({
+      documentId: 'doc_surrogate',
+      loadingTask: {
+        promise: Promise.resolve({ numPages: 1, getPage: async () => page }),
+        destroy: async () => undefined,
+      },
+      abortRange: () => undefined,
+      maxPages: 5,
+      maxTextItemsPerPage: 100,
+      maxExtractedChars: 7, // splits right inside 😀 (indices 6..7)
+      maxSlides: 50,
+      renderTimeoutMs: 5_000,
+      totalProcessingTimeoutMs: 10_000,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.truncated).toBe(true);
+      const body = res.slides.map((s) => s.body).join('');
+      for (let i = 0; i < body.length; i += 1) {
+        const c = body.charCodeAt(i);
+        expect(c >= 0xd800 && c <= 0xdbff).toBe(false);
+        expect(c >= 0xdc00 && c <= 0xdfff).toBe(false);
+      }
+      expect(body).toContain('Hello');
+    }
+  });
+
+  it('uses hybrid 2-pass reflow so giant cover pages do not poison median font and page-0 running headers are stripped', async () => {
+    const coverPage = makeStreamingPage([[
+      makeItem('Annual Journal — 1', 40, 770, 180, 9),
+      makeItem('Collected Field Notes', 60, 500, 420, 32),
+      makeItem('Volume Four', 120, 440, 260, 24),
+    ]]);
+    const bodyPages = [2, 3, 4].map((p) =>
+      makeStreamingPage([[
+        makeItem(`Annual Journal — ${p}`, 40, 770, 180, 9),
+        makeItem(`Body paragraph one on page ${p} explaining offline local-first architecture in detail.`, 40, 620, 460, 11),
+        makeItem(`Body paragraph two on page ${p} continuing narrative flow accurately.`, 40, 580, 440, 11),
+        makeItem(`Body paragraph three on page ${p} confirming median body font stability.`, 40, 540, 450, 11),
+      ]]),
+    );
+    const allPages = [coverPage, ...bodyPages];
+    const res = await runStreamingPdfExtraction({
+      documentId: 'doc_hybrid_cover',
+      loadingTask: {
+        promise: Promise.resolve({
+          numPages: allPages.length,
+          getPage: async (n) => allPages[n - 1]!,
+        }),
+        destroy: async () => undefined,
+      },
+      abortRange: () => undefined,
+      maxPages: 20,
+      maxTextItemsPerPage: 200,
+      maxExtractedChars: 100_000,
+      maxSlides: 100,
+      renderTimeoutMs: 5_000,
+      totalProcessingTimeoutMs: 10_000,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      const joined = res.slides.map((s) => `${s.heading ?? ''} ${s.body ?? ''}`).join(' ');
+      expect(joined).not.toContain('Annual Journal');
+      expect(joined).toContain('Collected Field Notes');
+      expect(joined).toContain('Body paragraph one on page 2');
+      expect(joined).toContain('Body paragraph three on page 4');
+    }
   });
 });

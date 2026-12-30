@@ -3,6 +3,7 @@ import {
   isChapterHeading,
   isHeadingBlock,
   repairHyphenation,
+  repairHyphenationPreservingLines,
   splitIntoSentences,
 } from './text';
 import type {
@@ -124,16 +125,64 @@ function tryReconstructGeometricTable(
     return null;
   }
 
-  // Cluster column X starts across rows (within 18 units).
-  const colAnchors: number[] = [];
+  // Guard against treating 2-column prose sentences (without numeric cells) as tables.
+  const allCells = rowGroups.flatMap((r) => r.cells);
+  const hasNumericCell = allCells.some((c) => /\d/.test(c.text));
+  const proseLikeCells = allCells.filter(
+    (c) => c.text.trim().split(/\s+/).length >= 6 && /[.!?]$/.test(c.text.trim()),
+  ).length;
+  if (!hasNumericCell && proseLikeCells >= 2) {
+    return null;
+  }
+
+  // Cluster column anchors using left, right (for right-aligned numbers), OR center edges.
+  const fontSizes = allCells.map((c) => c.fontSize).filter((f) => f > 0).sort((a, b) => a - b);
+  const medianRowFont = fontSizes.length > 0 ? fontSizes[Math.floor(fontSizes.length / 2)]! : 12;
+  const colTol = Math.max(12, medianRowFont * 1.4);
+
+  interface ColAnchor {
+    left: number;
+    center: number;
+    right: number;
+    count: number;
+  }
+  const anchorDistance = (a: ColAnchor, cell: RawTextBlock): number => {
+    const right = cell.x + cell.width;
+    const center = cell.x + cell.width / 2;
+    return Math.min(
+      Math.abs(cell.x - a.left),
+      Math.abs(right - a.right),
+      Math.abs(center - a.center) * 1.25,
+    );
+  };
+
+  const colAnchors: ColAnchor[] = [];
   for (const row of rowGroups) {
     for (const cell of row.cells) {
-      if (!colAnchors.some((ax) => Math.abs(ax - cell.x) <= 18)) {
-        colAnchors.push(cell.x);
+      const right = cell.x + cell.width;
+      const center = cell.x + cell.width / 2;
+      let bestIdx = -1;
+      let bestDist = colTol + 0.001;
+      for (let i = 0; i < colAnchors.length; i += 1) {
+        const d = anchorDistance(colAnchors[i]!, cell);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx >= 0) {
+        const a = colAnchors[bestIdx]!;
+        const n = a.count + 1;
+        a.left = (a.left * a.count + cell.x) / n;
+        a.center = (a.center * a.count + center) / n;
+        a.right = (a.right * a.count + right) / n;
+        a.count = n;
+      } else {
+        colAnchors.push({ left: cell.x, center, right, count: 1 });
       }
     }
   }
-  colAnchors.sort((a, b) => a - b);
+  colAnchors.sort((a, b) => a.center - b.center);
   if (colAnchors.length < 2) {
     return null;
   }
@@ -144,7 +193,7 @@ function tryReconstructGeometricTable(
       let bestCol = 0;
       let bestDist = Number.POSITIVE_INFINITY;
       for (let c = 0; c < colAnchors.length; c += 1) {
-        const d = Math.abs(colAnchors[c]! - cell.x);
+        const d = anchorDistance(colAnchors[c]!, cell);
         if (d < bestDist) {
           bestDist = d;
           bestCol = c;
@@ -200,14 +249,28 @@ function isCandidateTocEntry(line: string): boolean {
   return isStrongTocEntry(line) || TRAILING_PAGE_ENTRY_PATTERN.test(line);
 }
 
+const MATH_ABS_OR_COND_PATTERN = /(?:\|[a-z0-9_+\-*/()\s]{1,18}\|\s*[=<>≤≥≠≈]|[=<>≤≥≠≈]\s*\|[a-z0-9_+\-*/()\s]{1,18}\||\b[PQ]\s*\([^()]+\|[^()]+\))/i;
+
 function isTableLine(text: string): boolean {
   const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
-  const pipeLines = lines.filter((l) => l.split('|').length >= 2);
+  const pipeLines = lines.filter((l) => {
+    if (MATH_ABS_OR_COND_PATTERN.test(l)) {
+      return false;
+    }
+    const parts = l.split('|');
+    if (parts.length < 2) {
+      return false;
+    }
+    return l.includes(' | ') || parts.length >= 3;
+  });
   if (pipeLines.length >= 2) {
     return true;
   }
-  if (lines.length === 1 && (lines[0]?.split('|').length ?? 0) >= 3) {
-    return true;
+  if (lines.length === 1) {
+    const only = lines[0] ?? '';
+    if (!MATH_ABS_OR_COND_PATTERN.test(only) && only.split(' | ').length >= 3) {
+      return true;
+    }
   }
   const tabLines = lines.filter((l) => l.includes('\t'));
   return tabLines.length >= 2;
@@ -225,12 +288,53 @@ function isEquationText(text: string): boolean {
   return words.length <= 2;
 }
 
+const DIALOGUE_TAG_PATTERN = /\b(?:he|she|they|i|we)\s+(?:said|asked|replied|whispered|shouted|muttered|answered|cried|added|laughed|smiled|sighed|murmured)\b|\b(?:said|asked|replied|whispered|shouted|muttered|answered)\s+\p{Lu}/iu;
+
+function isVerseBlockText(text: string): boolean {
+  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  if (lines.length < 2) {
+    return false;
+  }
+  if (lines.some((l) => l.length > 76 || /\p{Ll}-$/u.test(l))) {
+    return false;
+  }
+  if (
+    lines.some(
+      (l) =>
+        UNORDERED_LIST_PATTERN.test(l) ||
+        ORDERED_LIST_PATTERN.test(l) ||
+        DOT_LEADER_PAGE_PATTERN.test(l) ||
+        isCandidateTocEntry(l),
+    )
+  ) {
+    return false;
+  }
+  let deliberateBreaks = 0;
+  for (let i = 0; i < lines.length - 1; i += 1) {
+    const cur = lines[i]!;
+    const nxt = lines[i + 1]!;
+    const curEndsNonTerminal = /[,;:—–]$/.test(cur) || !/[.!?…।॥。！？؟"”'’]$/.test(cur);
+    const nxtStartsCap = /^\p{Lu}/u.test(nxt.replace(/^["“'‘(\[—–\s]+/, ''));
+    if (curEndsNonTerminal && nxtStartsCap) {
+      deliberateBreaks += 1;
+    }
+  }
+  if (lines.length === 2) {
+    return deliberateBreaks === 1 && /[,;—–]$/.test(lines[0]!) && lines[0]!.length <= 64 && lines[1]!.length <= 64;
+  }
+  const avgLen = lines.reduce((sum, l) => sum + l.length, 0) / lines.length;
+  return deliberateBreaks >= Math.max(2, Math.ceil((lines.length - 1) * 0.6)) || (lines.length >= 4 && avgLen <= 48 && deliberateBreaks >= 1);
+}
+
 function isQuoteText(text: string): boolean {
   if (text.startsWith('> ')) {
     return true;
   }
   const trimmed = text.trim();
-  if (trimmed.length < 24) {
+  if (trimmed.length < 40) {
+    return false;
+  }
+  if (DIALOGUE_TAG_PATTERN.test(trimmed)) {
     return false;
   }
   return (
@@ -332,6 +436,23 @@ export function buildContentBlocks(
           type: 'list',
           ordered,
           items,
+          blockIndex,
+          ...makeSourceMeta(sourcePage, blockIndex, raw, documentId),
+        });
+      }
+      continue;
+    }
+
+    const keepLineBreaks =
+      Boolean(raw.preserveLineBreaks) ||
+      (!isHeadingBlock(raw, medianFontSize) && isVerseBlockText(cleaned));
+    if (keepLineBreaks) {
+      const verseText = repairHyphenationPreservingLines(cleaned);
+      if (verseText) {
+        blocks.push({
+          type: 'paragraph',
+          text: verseText,
+          preserveLineBreaks: true,
           blockIndex,
           ...makeSourceMeta(sourcePage, blockIndex, raw, documentId),
         });
@@ -642,6 +763,33 @@ export function splitOversizedBlock(block: ContentBlock, maxChars: number): Cont
     }
     if (entries.length > 0) {
       out.push({ ...copyBlockMeta(block), type: 'toc', entries, blockIndex: block.blockIndex });
+    }
+    return out;
+  }
+
+  if (block.type === 'paragraph' && block.preserveLineBreaks) {
+    const lines = block.text.split('\n').filter((l) => l.length > 0);
+    const out: ContentBlock[] = [];
+    let buf: string[] = [];
+    let len = 0;
+    for (const line of lines) {
+      const sep = buf.length > 0 ? 1 : 0;
+      if (len + sep + line.length > maxChars && buf.length > 0) {
+        out.push({ ...block, text: buf.join('\n') });
+        buf = [];
+        len = 0;
+      }
+      if (line.length > maxChars) {
+        for (const piece of splitLongText(line, maxChars)) {
+          out.push({ ...block, text: piece });
+        }
+      } else {
+        buf.push(line);
+        len += (buf.length > 1 ? 1 : 0) + line.length;
+      }
+    }
+    if (buf.length > 0) {
+      out.push({ ...block, text: buf.join('\n') });
     }
     return out;
   }

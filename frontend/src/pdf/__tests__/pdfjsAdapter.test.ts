@@ -244,4 +244,101 @@ describe('pdfjsAdapter', () => {
     expect(texts).toContain('Main narrative paragraph stays intact.');
     expect(texts).toContain('1. Source citation note.');
   });
+
+  it('merges inline bold, italic, and raised superscript markers into one continuous sentence', () => {
+    const page = convertPdfJsTextContentToPage({
+      pageIndex: 0,
+      pageWidth: 600,
+      pageHeight: 800,
+      textContent: {
+        styles: {
+          f_reg: { fontFamily: 'Inter-Regular' },
+          f_bold: { fontFamily: 'Inter-Bold' },
+          f_it: { fontFamily: 'Inter-Italic' },
+        },
+        items: [
+          pdfItem('The ', 40, 700, 22, 12, 'f_reg'),
+          pdfItem('attention', 64, 700, 52, 12, 'f_bold'),
+          pdfItem('[1]', 117, 704, 12, 8, 'f_reg'),
+          pdfItem(' mechanism ', 130, 700, 68, 12, 'f_reg'),
+          pdfItem('scales', 200, 700, 34, 12, 'f_it'),
+          pdfItem(' cleanly.', 236, 700, 50, 12, 'f_reg'),
+        ],
+      },
+    });
+    expect(page.blocks).toHaveLength(1);
+    expect(page.blocks[0]?.text).toBe('The attention[1] mechanism scales cleanly.');
+    expect(page.blocks[0]?.isBold).toBe(false);
+  });
+
+  it('merges double-spaced prose via page-relative leading and preserves blank-line paragraph breaks', () => {
+    const page = convertPdfJsTextContentToPage({
+      pageIndex: 0,
+      pageWidth: 600,
+      pageHeight: 800,
+      textContent: {
+        items: [
+          pdfItem('First line of a double-spaced academic paragraph', 40, 700, 340, 12),
+          pdfItem('second line continues directly beneath it', 40, 676, 320, 12),
+          pdfItem('third line finishes the same thought', 40, 652, 310, 12),
+          pdfItem('fourth line wraps smoothly inside paragraph.', 40, 628, 330, 12),
+          // Blank-line paragraph jump (48pt baseline delta = 36pt gap >> 12pt typical leading)
+          pdfItem('Second paragraph starts cleanly after blank line.', 40, 580, 340, 12),
+        ],
+      },
+    });
+    expect(page.blocks).toHaveLength(2);
+    expect(page.blocks[0]?.text).toContain('First line');
+    expect(page.blocks[0]?.text).toContain('fourth line');
+    expect(page.blocks[1]?.text).toContain('Second paragraph starts cleanly');
+  });
+
+  it('sorts multi-run RTL Arabic lines right-to-left on the same baseline', () => {
+    const page = convertPdfJsTextContentToPage({
+      pageIndex: 0,
+      pageWidth: 600,
+      pageHeight: 800,
+      textContent: {
+        items: [
+          pdfItem('اليوم', 240, 700, 44, 12),
+          pdfItem('بالعالم', 292, 700, 54, 12),
+          pdfItem('مرحبا', 354, 700, 48, 12),
+        ],
+      },
+    });
+    expect(page.blocks).toHaveLength(1);
+    expect(page.blocks[0]?.text).toBe('مرحبا بالعالم اليوم');
+  });
+
+  it('detects poetry stanzas, merges centered titles, and keeps standalone years near margin', () => {
+    const page = convertPdfJsTextContentToPage({
+      pageIndex: 0,
+      pageWidth: 600,
+      pageHeight: 800,
+      textContent: {
+        items: [
+          // Widest prose line establishes column measure
+          pdfItem('A standard full-width narrative line that sets the expected right wrap boundary cleanly.', 40, 720, 480, 12),
+          // Poetry stanza (short lines, deliberate caps after comma/question)
+          pdfItem('What to cling on,', 40, 650, 110, 12),
+          pdfItem('To ignite a flame?', 40, 634, 115, 12),
+          pdfItem('Doable or undoable,', 40, 618, 128, 12),
+          pdfItem('My hopes flow to you.', 40, 602, 132, 12),
+          // Centered 2-line epigraph
+          pdfItem('First centered line', 230, 500, 140, 12),
+          pdfItem('Longer centered second line', 200, 484, 200, 12),
+          // Standalone year in footer band must NOT be dropped as a page marker
+          pdfItem('2024', 280, 24, 34, 12),
+        ],
+      },
+    });
+    const poem = page.blocks.find((b) => b.text.includes('What to cling on,'));
+    expect(poem?.preserveLineBreaks).toBe(true);
+    expect(poem?.text).toContain('What to cling on,\nTo ignite a flame?');
+
+    const centered = page.blocks.find((b) => b.text.includes('First centered line'));
+    expect(centered?.text).toContain('Longer centered second line');
+
+    expect(page.blocks.some((b) => b.text === '2024')).toBe(true);
+  });
 });

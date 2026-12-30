@@ -10,6 +10,7 @@ import {
   cleanText,
   computeMedianFontSize,
   isContinuationParagraphStart,
+  isExplicitChapterHeading,
   isUnfinishedParagraphEnd,
   normalizeHeaderFooterKey,
   toDisplayTitleCase,
@@ -36,7 +37,34 @@ const MIN_INLINE_HEADING_TAIL = 80;
 const SPARSE_FILL_RATIO = 0.55;
 const KEYPOINT_CUE = /^(key takeaway|summary|theorem|definition|note|rule|principle)\b/i;
 const CHAPTER_PREFIX_STRIP = /^(chapter|part|section)\s+(\d+|[ivxlcdm]+)\s*[:\-–—.]?\s*/i;
-const STANDALONE_PAGE_MARKER = /^(page\s+\d+(\s*(of|\/)\s*\d+)?|\d+\s*(of|\/)\s*\d+|\d{1,5})$/i;
+const EXPLICIT_PAGE_MARKER = /^(page\s+\d+(\s*(of|\/)\s*\d+)?|\d+\s*(of|\/)\s*\d+)$/i;
+const BARE_NUMBER_MARKER = /^\d{1,5}$/;
+
+function isMarginPageMarker(
+  cleaned: string,
+  y: number,
+  bottom: number,
+  pageHeight: number,
+  fontSize: number,
+  medianFont: number,
+): boolean {
+  if (EXPLICIT_PAGE_MARKER.test(cleaned)) {
+    return true;
+  }
+  if (!BARE_NUMBER_MARKER.test(cleaned) || pageHeight <= 0) {
+    return false;
+  }
+  const numeric = Number(cleaned);
+  const inOuterMargin = y <= pageHeight * 0.08 || bottom >= pageHeight * 0.92;
+  if (!inOuterMargin) {
+    return false;
+  }
+  // Avoid stripping standalone publication/copyright years (e.g. 1999, 2024) at body size.
+  if (numeric >= 1900 && numeric <= 2100 && fontSize >= medianFont * 0.92) {
+    return false;
+  }
+  return fontSize <= medianFont * 1.15;
+}
 
 const LOCAL_IMAGE_URI_PREFIXES = ['file://', 'content://', 'asset://'] as const;
 
@@ -77,7 +105,13 @@ function classifyVariant(
   if (!headingBlock && blocks.length === 1 && blocks[0]?.type === 'quote') {
     return 'quote';
   }
-  if (!headingBlock && body.length > 0 && body.length <= 120 && !body.includes('\n')) {
+  if (
+    !headingBlock &&
+    body.length > 0 &&
+    body.length <= 120 &&
+    !body.includes('\n') &&
+    !(blocks[0]?.type === 'paragraph' && blocks[0].preserveLineBreaks)
+  ) {
     return 'quote';
   }
   return 'standard';
@@ -250,7 +284,7 @@ function processPageBlocks(
   state: ReflowEngineState,
 ): ReelSlideOutput[] {
   const out: ReelSlideOutput[] = [];
-  const ordered = sortBlocksByReadingOrder(page.blocks, page.width);
+  const ordered = sortBlocksByReadingOrder(page.blocks, page.width, page.height);
 
   const filtered = ordered.filter((block, blockIdx) => {
     const cleaned = cleanText(block.text);
@@ -267,7 +301,7 @@ function processPageBlocks(
     if (!inBand) {
       return true;
     }
-    if (STANDALONE_PAGE_MARKER.test(cleaned)) {
+    if (isMarginPageMarker(cleaned, block.y, block.y + block.height, page.height, block.fontSize, medianFont)) {
       state.removedBlocks.push({
         pageIndex: page.pageIndex,
         blockIndex: blockIdx,
@@ -363,11 +397,13 @@ function processPageBlocks(
       if (
         last &&
         last.type === 'paragraph' &&
+        !last.preserveLineBreaks &&
+        !block.preserveLineBreaks &&
         isUnfinishedParagraphEnd(last.text) &&
         isContinuationParagraphStart(block.text)
       ) {
         const joinHyphen =
-          config.fixHyphens && /[a-z]-$/.test(last.text) && /^[a-z]/.test(block.text);
+          config.fixHyphens && /\p{Ll}-$/u.test(last.text) && /^\p{Ll}/u.test(block.text);
         const mergedText = joinHyphen
           ? `${last.text.slice(0, -1)}${block.text}`
           : `${last.text} ${block.text}`;
@@ -400,13 +436,24 @@ function processPageBlocks(
 
     if (block.type === 'heading') {
       if (block.isChapter) {
-        state.chapterCounter += 1;
-        const stripped = block.text.replace(CHAPTER_PREFIX_STRIP, '').trim();
-        const labelTitle = toDisplayTitleCase(stripped || block.text);
-        state.activeChapterLabel = truncateAtWordBoundary(
-          `Ch. ${String(state.chapterCounter).padStart(2, '0')} · ${labelTitle}`,
-          MAX_CHAPTER_LABEL_CHARS,
-        );
+        const isExplicit = isExplicitChapterHeading(block.text);
+        let chapterNum: number | undefined;
+        if (isExplicit) {
+          state.chapterCounter += 1;
+          chapterNum = state.chapterCounter;
+          const stripped = block.text.replace(CHAPTER_PREFIX_STRIP, '').trim();
+          const labelTitle = toDisplayTitleCase(stripped || block.text);
+          state.activeChapterLabel = truncateAtWordBoundary(
+            `Ch. ${String(chapterNum).padStart(2, '0')} · ${labelTitle}`,
+            MAX_CHAPTER_LABEL_CHARS,
+          );
+        } else {
+          // Implicit large headings (poem/essay/book titles) keep clean titles without bogus "Ch. NN ·" prefixes.
+          state.activeChapterLabel = truncateAtWordBoundary(
+            toDisplayTitleCase(block.text),
+            MAX_CHAPTER_LABEL_CHARS,
+          );
+        }
 
         // Start a fresh chapter slide ONLY when the buffered slide is already well-filled.
         // Sparse title, dedication, copyright, author, or short intro pages pack efficiently.
@@ -418,7 +465,7 @@ function processPageBlocks(
           startAnchorIfEmpty(state, page.pageIndex, block.blockIndex);
           state.pendingHeading = block;
           state.pendingChapterLabel = state.activeChapterLabel;
-          state.pendingChapterNum = state.chapterCounter;
+          state.pendingChapterNum = chapterNum;
         } else {
           // Keep exact reading order without wasting a slide on sparse front matter.
           const inlineLen = formatSlideBlock(block).length;
@@ -427,9 +474,19 @@ function processPageBlocks(
             startAnchorIfEmpty(state, page.pageIndex, block.blockIndex);
             state.pendingHeading = block;
             state.pendingChapterLabel = state.activeChapterLabel;
-            state.pendingChapterNum = state.chapterCounter;
+            state.pendingChapterNum = chapterNum;
           } else {
-            state.pendingChapterLabel = state.activeChapterLabel;
+            // Only replace the buffered slide's chapterLabel if it still holds a generic Page N placeholder
+            // with short front-matter lead-in; never relabel a substantive previous chapter's slide.
+            if (
+              state.pendingHeading === undefined &&
+              state.pendingChapterNum === undefined &&
+              state.pendingChars <= 60 &&
+              (!state.pendingChapterLabel || /^Page \d+$/.test(state.pendingChapterLabel))
+            ) {
+              state.pendingChapterLabel = state.activeChapterLabel;
+              state.pendingChapterNum = chapterNum;
+            }
             pushBlockPiece(state, config, block, page.pageIndex, out);
           }
         }
@@ -543,24 +600,55 @@ export interface ReflowAuditResult {
  * Incremental page-by-page reflow processor for memory-constrained environments.
  * Call `flush()` once all pages have been pushed to emit the final buffered slide.
  */
+function computeHistogramMedian(histogram: ReadonlyMap<number, number>, totalCount: number): number {
+  if (totalCount <= 0 || histogram.size === 0) {
+    return 12;
+  }
+  const buckets = Array.from(histogram.entries()).sort((a, b) => a[0] - b[0]);
+  const target = (totalCount - 1) / 2;
+  const loIdx = Math.floor(target);
+  const hiIdx = Math.ceil(target);
+  let seen = 0;
+  let loVal = 12;
+  let hiVal = 12;
+  let foundLo = false;
+  for (const [size, count] of buckets) {
+    const nextSeen = seen + count;
+    if (!foundLo && loIdx < nextSeen) {
+      loVal = size;
+      foundLo = true;
+    }
+    if (hiIdx < nextSeen) {
+      hiVal = size;
+      break;
+    }
+    seen = nextSeen;
+  }
+  return (loVal + hiVal) / 2;
+}
+
 export function createStreamingReflow(options: ReflowOptions): StreamingReflowProcessor {
   const config = resolveConfig(options);
   const state = createInitialState();
-  const sampledSizes: number[] = [];
+  // Bounded 0.5pt font-size frequency histogram so giant cover pages never poison the entire book.
+  const fontHistogram = new Map<number, number>();
+  let totalFontSamples = 0;
   let runningMedianFont: number | undefined;
 
   return {
     pushPage(page: RawPageInput): ReelSlideOutput[] {
-      if (sampledSizes.length < 64) {
-        for (const b of page.blocks) {
-          if (sampledSizes.length >= 64) break;
-          if (Number.isFinite(b.fontSize) && b.fontSize > 0) {
-            sampledSizes.push(b.fontSize);
+      for (const b of page.blocks) {
+        if (Number.isFinite(b.fontSize) && b.fontSize > 0) {
+          const bucket = Math.round(b.fontSize * 2) / 2;
+          const prev = fontHistogram.get(bucket);
+          if (prev !== undefined || fontHistogram.size < 512) {
+            fontHistogram.set(bucket, (prev ?? 0) + 1);
+            totalFontSamples += 1;
           }
         }
-        if (sampledSizes.length > 0) {
-          runningMedianFont = computeMedianFontSize(sampledSizes);
-        }
+      }
+      if (totalFontSamples > 0) {
+        runningMedianFont = computeHistogramMedian(fontHistogram, totalFontSamples);
       }
       return processPageBlocks(page, runningMedianFont ?? 12, null, config, state);
     },
@@ -599,6 +687,26 @@ export function reflowPagesWithAudit(
     slides.push(...processPageBlocks(page, medianFont, boilerplateMap, config, state));
   }
   flushPending(state, config, slides);
+
+  // Safety valve: if aggressive header/footer stripping removed 100% of a document whose
+  // pages actually contain text (e.g. uniform slide decks, forms, repetitive templates),
+  // retry without boilerplate stripping instead of misreporting a blank/scanned PDF.
+  if (
+    slides.length === 0 &&
+    config.stripBoilerplate &&
+    state.removedBlocks.length > 0 &&
+    pages.some((p) => p.blocks.some((b) => cleanText(b.text).length > 0))
+  ) {
+    const retryConfig: ReflowConfig = { ...config, stripBoilerplate: false };
+    const retryState = createInitialState();
+    const retrySlides: ReelSlideOutput[] = [];
+    for (const page of pages) {
+      retrySlides.push(...processPageBlocks(page, medianFont, null, retryConfig, retryState));
+    }
+    flushPending(retryState, retryConfig, retrySlides);
+    return { slides: retrySlides, removedBlocks: [] };
+  }
+
   return { slides, removedBlocks: state.removedBlocks };
 }
 

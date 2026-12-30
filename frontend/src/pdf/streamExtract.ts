@@ -6,7 +6,13 @@ import {
   estimateSlideByteSize,
   type Slide,
 } from '@scroll/contracts';
-import { createStreamingReflow } from '@scroll/reel-core';
+import {
+  createStreamingReflow,
+  reflowPagesWithAudit,
+  sliceUtf16Safe,
+  type RawPageInput,
+  type ReelSlideOutput,
+} from '@scroll/reel-core';
 import {
   convertPdfJsTextContentToPage,
   isPdfJsTextItem,
@@ -19,6 +25,8 @@ export type { TruncationReasonKind };
 
 const DOC_CLEANUP_INTERVAL = 10;
 const MAX_STYLES_ENTRIES = 512;
+/** Buffer compact RawPageInput[] up to ~1M chars for document-wide median font & boilerplate scoring. */
+const HYBRID_REFLOW_CHAR_BUDGET = 1_000_000;
 
 export class StreamAbortError extends Error {
   constructor(message = 'Operation canceled.') {
@@ -197,8 +205,11 @@ function applyTextItemAndCharLimits(params: {
     }
     if (state.chars + len > charLimit) {
       if (state.chars < charLimit) {
-        outItems.push({ ...candidate, str: candidate.str.slice(0, charLimit - state.chars) });
-        state.chars = charLimit;
+        const clipped = sliceUtf16Safe(candidate.str, charLimit - state.chars);
+        if (clipped.length > 0) {
+          outItems.push({ ...candidate, str: clipped });
+          state.chars += clipped.length;
+        }
       }
       return remainingDocChars <= maxPageChars ? 'char-budget' : 'page-chars';
     }
@@ -415,12 +426,71 @@ export async function runStreamingPdfExtraction(params: {
     stripHeadersFooters: true,
     repairHyphenation: true,
   });
+  let bufferedPages: RawPageInput[] | null = [];
+  let bufferedChars = 0;
+  let flushedReflow = false;
   const slides: Slide[] = [];
   let totalSlidesBytes = 2;
   let hitSlidesCap = false;
 
-  const pushSlides = (batch: ReturnType<typeof reflow.pushPage>) => {
-    for (const rawSlide of batch) {
+  const splitOversizedSlide = (rawSlide: ReelSlideOutput, depth = 0): ReelSlideOutput[] => {
+    if (depth >= 6) {
+      return [rawSlide];
+    }
+    if (rawSlide.blocks && rawSlide.blocks.length >= 2) {
+      const mid = Math.ceil(rawSlide.blocks.length / 2);
+      const leftBlocks = rawSlide.blocks.slice(0, mid);
+      const rightBlocks = rawSlide.blocks.slice(mid);
+      const renderBlockText = (blocks: NonNullable<ReelSlideOutput['blocks']>) =>
+        blocks
+          .map((b) => {
+            switch (b.type) {
+              case 'heading': return `## ${b.text}`;
+              case 'paragraph': return b.text;
+              case 'list': return b.items.map((it, i) => (b.ordered ? `${i + 1}. ${it}` : `• ${it}`)).join('\n');
+              case 'quote': return `> ${b.text}`;
+              case 'table': return b.rows.join('\n');
+              case 'toc': return b.entries.join('\n');
+              case 'equation': return b.text;
+              case 'image': return '';
+            }
+          })
+          .filter(Boolean)
+          .join('\n\n');
+      return [
+        { ...rawSlide, id: `${rawSlide.id}a`, blocks: leftBlocks, body: renderBlockText(leftBlocks) },
+        { ...rawSlide, id: `${rawSlide.id}b`, heading: undefined, blocks: rightBlocks, body: renderBlockText(rightBlocks) },
+      ];
+    }
+    if (rawSlide.body.length > 200) {
+      const half = Math.floor(rawSlide.body.length / 2);
+      let cut = rawSlide.body.lastIndexOf('\n', half);
+      if (cut < Math.floor(rawSlide.body.length * 0.25)) {
+        cut = rawSlide.body.lastIndexOf(' ', half);
+      }
+      if (cut <= 0) {
+        cut = sliceUtf16Safe(rawSlide.body, half).length;
+      }
+      const leftText = sliceUtf16Safe(rawSlide.body, cut).trim();
+      const rightText = rawSlide.body.slice(cut).trim();
+      if (leftText && rightText) {
+        return [
+          { ...rawSlide, id: `${rawSlide.id}a`, body: leftText, blocks: undefined },
+          { ...rawSlide, id: `${rawSlide.id}b`, heading: undefined, body: rightText, blocks: undefined },
+        ];
+      }
+    }
+    return [rawSlide];
+  };
+
+  const pushSlides = (batch: readonly ReelSlideOutput[]) => {
+    const queue: Array<{ slide: ReelSlideOutput; depth: number }> = batch.map((slide) => ({
+      slide,
+      depth: 0,
+    }));
+    while (queue.length > 0) {
+      const entry = queue.shift()!;
+      const rawSlide = entry.slide;
       if (signal?.aborted) {
         throw new StreamAbortError('Conversion canceled.');
       }
@@ -435,12 +505,26 @@ export async function runStreamingPdfExtraction(params: {
         layoutVersion: SLIDE_LAYOUT_VERSION,
       });
       if (!parsed.success) {
+        if (entry.depth < 6) {
+          const split = splitOversizedSlide(rawSlide, entry.depth);
+          if (split.length > 1) {
+            queue.unshift(...split.map((s) => ({ slide: s, depth: entry.depth + 1 })));
+            continue;
+          }
+        }
         throw new Error(
           `Generated slide failed contract validation: ${parsed.error.issues[0]?.message ?? 'invalid slide'}`,
         );
       }
       const slideBytes = estimateSlideByteSize(parsed.data);
       if (slideBytes > PDF_SECURITY_LIMITS.maxSlideBytes) {
+        if (entry.depth < 6) {
+          const split = splitOversizedSlide(rawSlide, entry.depth);
+          if (split.length > 1) {
+            queue.unshift(...split.map((s) => ({ slide: s, depth: entry.depth + 1 })));
+            continue;
+          }
+        }
         throw new Error(
           `Generated slide exceeds ${Math.round(PDF_SECURITY_LIMITS.maxSlideBytes / 1024)} KB safety limit.`,
         );
@@ -457,6 +541,46 @@ export async function runStreamingPdfExtraction(params: {
       totalSlidesBytes += slideBytes + (slides.length > 1 ? 1 : 0);
     }
     return true;
+  };
+
+  const finalizeReflow = () => {
+    if (flushedReflow || hitSlidesCap) {
+      return;
+    }
+    flushedReflow = true;
+    if (bufferedPages !== null) {
+      const pagesToReflow = bufferedPages;
+      bufferedPages = null;
+      if (pagesToReflow.length > 0) {
+        const audit = reflowPagesWithAudit(pagesToReflow, {
+          documentId,
+          stripHeadersFooters: true,
+          repairHyphenation: true,
+        });
+        pushSlides(audit.slides);
+      }
+      return;
+    }
+    pushSlides(reflow.flush());
+  };
+
+  const ingestPage = (rawPage: RawPageInput, pageChars: number) => {
+    if (bufferedPages !== null) {
+      if (bufferedChars + pageChars <= HYBRID_REFLOW_CHAR_BUDGET) {
+        bufferedPages.push(rawPage);
+        bufferedChars += pageChars;
+        return;
+      }
+      // Seamlessly spill into bounded histogram streaming mode for giant documents.
+      const spill = bufferedPages;
+      bufferedPages = null;
+      for (const p of spill) {
+        if (!pushSlides(reflow.pushPage(p))) {
+          return;
+        }
+      }
+    }
+    pushSlides(reflow.pushPage(rawPage));
   };
 
   try {
@@ -489,7 +613,7 @@ export async function runStreamingPdfExtraction(params: {
 
       const remainingChars = maxExtractedChars - totalExtractedChars;
       if (remainingChars <= 0) {
-        pushSlides(reflow.flush());
+        finalizeReflow();
         markTruncated(
           'char-budget',
           `Stopped at ${maxExtractedChars.toLocaleString()}-character document budget.`,
@@ -499,7 +623,7 @@ export async function runStreamingPdfExtraction(params: {
 
       const remainingItems = maxTotalTextItems - totalExtractedItems;
       if (remainingItems <= 0) {
-        pushSlides(reflow.flush());
+        finalizeReflow();
         markTruncated(
           'total-text-items',
           `Stopped at ${maxTotalTextItems.toLocaleString()}-item document limit.`,
@@ -509,7 +633,7 @@ export async function runStreamingPdfExtraction(params: {
 
       if (Date.now() - startedAt > totalProcessingTimeoutMs) {
         teardown();
-        pushSlides(reflow.flush());
+        finalizeReflow();
         if (slides.length > 0) {
           markTruncated(
             'timeout',
@@ -571,7 +695,7 @@ export async function runStreamingPdfExtraction(params: {
           return { ok: false, canceled: true, reason: 'Conversion canceled.' };
         }
 
-        pushSlides(reflow.pushPage(rawPage));
+        ingestPage(rawPage, bounded.inspectedChars);
 
         if (bounded.truncatedKind === 'text-items') {
           markTruncated(
@@ -579,7 +703,7 @@ export async function runStreamingPdfExtraction(params: {
             `Truncated page ${pageNum} at ${maxTextItemsPerPage.toLocaleString()} text items.`,
           );
         } else if (bounded.truncatedKind === 'total-text-items') {
-          pushSlides(reflow.flush());
+          finalizeReflow();
           markTruncated(
             'total-text-items',
             `Stopped at ${maxTotalTextItems.toLocaleString()}-item document limit.`,
@@ -591,7 +715,7 @@ export async function runStreamingPdfExtraction(params: {
             `Truncated page ${pageNum} at ${maxCharsPerPage.toLocaleString()}-character page cap.`,
           );
         } else if (bounded.truncatedKind === 'char-budget') {
-          pushSlides(reflow.flush());
+          finalizeReflow();
           markTruncated(
             'char-budget',
             `Stopped at ${maxExtractedChars.toLocaleString()}-character document budget.`,
@@ -615,8 +739,11 @@ export async function runStreamingPdfExtraction(params: {
       }
     }
 
-    if (!hitSlidesCap) {
-      pushSlides(reflow.flush());
+    finalizeReflow();
+
+    if (signal?.aborted) {
+      teardown();
+      return { ok: false, canceled: true, reason: 'Conversion canceled.' };
     }
 
     if (slides.length === 0) {
@@ -643,7 +770,7 @@ export async function runStreamingPdfExtraction(params: {
     if (err instanceof StreamTimeoutError) {
       if (!hitSlidesCap && totalDocPages > 0) {
         try {
-          pushSlides(reflow.flush());
+          finalizeReflow();
         } catch {
           // Ignore flush error on timeout fallback.
         }

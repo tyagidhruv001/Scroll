@@ -74,8 +74,8 @@ export const Sha256HexSchema = z
 export const DocumentIdSchema = z.string().min(1).max(128);
 export const SlideIdSchema = z.string().min(1).max(160);
 
-export const SLIDE_EXTRACTION_VERSION = 1;
-export const SLIDE_LAYOUT_VERSION = 1;
+export const SLIDE_EXTRACTION_VERSION = 2;
+export const SLIDE_LAYOUT_VERSION = 2;
 
 export const SlideKindSchema = z.enum(['text', 'image', 'mixed']);
 export const SlideVariantSchema = z.enum([
@@ -137,6 +137,7 @@ export const ContentBlockSchema = z.discriminatedUnion('type', [
       ...BlockSourceMetaShape,
       type: z.literal('paragraph'),
       text: z.string().max(4000),
+      preserveLineBreaks: z.boolean().optional(),
     })
     .strict(),
   z

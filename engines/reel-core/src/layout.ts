@@ -292,15 +292,64 @@ function splitIntoHorizontalBands(
  * Builds a directed acyclic region graph (top-to-bottom + left-to-right column edges)
  * and resolves reading order via Kahn's topological sort with deterministic spatial tie-breaking.
  */
+const CAPTION_CUE_PATTERN = /^(?:fig(?:ure)?|table|chart|exhibit|plate|listing)\.?\s*\d+[:.\s]/i;
+const FOOTNOTE_CUE_PATTERN = /^(?:\[\d+\]|\d+[.)]\s|[*†‡§]\s)/;
+
+function isFooterRegion(region: LayoutRegionNode, pageHeight: number | undefined): boolean {
+  if (!pageHeight || pageHeight <= 0 || region.blocks.length === 0) {
+    return false;
+  }
+  const footerMinY = pageHeight * FOOTER_BAND_RATIO;
+  return region.blocks.every(
+    (b) => b.y >= footerMinY || (b.y + b.height >= footerMinY && FOOTNOTE_CUE_PATTERN.test(b.text.trim())),
+  );
+}
+
 export function analyzePageRegions(
   blocks: readonly RawTextBlock[],
   pageWidth: number,
+  pageHeight?: number,
 ): LayoutRegionNode[] {
   if (blocks.length === 0) {
     return [];
   }
 
-  const bands = splitIntoHorizontalBands(blocks, pageWidth);
+  // Normalize negative CropBox-shifted origins locally without mutating caller traceability coords.
+  let minX = 0;
+  for (const b of blocks) {
+    if (Number.isFinite(b.x) && b.x < minX) {
+      minX = b.x;
+    }
+  }
+  const shiftX = minX < 0 ? -minX : 0;
+  const origByWorking = new Map<RawTextBlock, RawTextBlock>();
+  const workingBlocks: RawTextBlock[] =
+    shiftX > 0
+      ? blocks.map((b) => {
+          const shifted = { ...b, x: b.x + shiftX };
+          origByWorking.set(shifted, b);
+          return shifted;
+        })
+      : [...blocks];
+
+  // Partition bottom-band footer/footnote blocks BEFORE column bucketing so left-aligned
+  // footnotes in 2-column papers are never swallowed into the left column region.
+  const mainWorkingBlocks: RawTextBlock[] = [];
+  const footerWorkingBlocks: RawTextBlock[] = [];
+  const footerMinY = pageHeight && pageHeight > 0 ? pageHeight * FOOTER_BAND_RATIO : Number.POSITIVE_INFINITY;
+  for (const wb of workingBlocks) {
+    if (
+      pageHeight &&
+      pageHeight > 0 &&
+      (wb.y >= footerMinY || (wb.y + wb.height >= footerMinY && FOOTNOTE_CUE_PATTERN.test(wb.text.trim())))
+    ) {
+      footerWorkingBlocks.push(wb);
+    } else {
+      mainWorkingBlocks.push(wb);
+    }
+  }
+
+  const bands = splitIntoHorizontalBands(mainWorkingBlocks, pageWidth);
   const nodes: LayoutRegionNode[] = [];
   let seq = 0;
 
@@ -354,7 +403,7 @@ export function analyzePageRegions(
         Math.min(a.bottom, b.bottom) > Math.max(a.y, b.y) - Y_LINE_TOLERANCE;
       const strictlyLeft = a.right <= b.x + 4;
 
-      if (strictlyAbove || (overlapsVertically && strictlyLeft && !strictlyAbove && b.bottom > a.y - Y_LINE_TOLERANCE)) {
+      if (strictlyAbove || (overlapsVertically && strictlyLeft && b.bottom > a.y - Y_LINE_TOLERANCE)) {
         // Avoid adding opposite edge if A and B overlap vertically and B is not strictly above A.
         if (!strictlyAbove && b.bottom <= a.y + Y_LINE_TOLERANCE) {
           continue;
@@ -415,27 +464,89 @@ export function analyzePageRegions(
     }
   }
 
-  for (let i = 0; i < ordered.length; i += 1) {
-    const r = ordered[i]!;
-    r.readingOrder = i;
-    r.type = r.columnCount > 1 && r.right - r.x < pageWidth * 0.28 ? 'sidebar' : 'main_content';
-    r.confidence = r.columnCount > 1 ? 0.8 : 0.9;
+  // Keep bottom-band footnotes/footers after main body columns so footnotes never interleave mid-column.
+  const mainRegions: LayoutRegionNode[] = [];
+  const footerRegions: LayoutRegionNode[] = [];
+  for (const r of ordered) {
+    if (isFooterRegion(r, pageHeight)) {
+      footerRegions.push(r);
+    } else {
+      mainRegions.push(r);
+    }
   }
-  return ordered;
+  if (footerWorkingBlocks.length > 0) {
+    const sortedFooter = [...footerWorkingBlocks].sort(yxSort);
+    const fb = boundsOf(sortedFooter);
+    footerRegions.push({
+      id: `r${seq++}`,
+      x: fb.x,
+      y: fb.y,
+      right: fb.right,
+      bottom: fb.bottom,
+      columnCount: 1,
+      blocks: sortedFooter,
+    });
+  }
+  const finalOrdered = [...mainRegions, ...footerRegions];
+  const medianFont = computeMedianFontSize(blocks.map((b) => b.fontSize));
+
+  for (let i = 0; i < finalOrdered.length; i += 1) {
+    const r = finalOrdered[i]!;
+    if (shiftX > 0) {
+      r.x -= shiftX;
+      r.right -= shiftX;
+      r.blocks = r.blocks.map((wb) => origByWorking.get(wb) ?? wb);
+    }
+    r.readingOrder = i;
+    const width = r.right - r.x;
+    const allInHeaderBand =
+      Boolean(pageHeight && pageHeight > 0) &&
+      r.blocks.every((b) => b.y <= pageHeight! * HEADER_BAND_RATIO && b.fontSize <= medianFont * 1.05);
+    const isCaption =
+      r.blocks.length <= 2 &&
+      r.blocks.some((b) => CAPTION_CUE_PATTERN.test(b.text.trim()));
+    if (isFooterRegion(r, pageHeight)) {
+      r.type = 'footer';
+      r.confidence = 0.85;
+    } else if (allInHeaderBand && i === 0 && r.blocks.length <= 2) {
+      r.type = 'header';
+      r.confidence = 0.75;
+    } else if (isCaption) {
+      r.type = 'caption';
+      r.confidence = 0.82;
+    } else if (r.columnCount === 1 && r.blocks.length >= 4) {
+      const subCols = findColumnBuckets(r.blocks, pageWidth);
+      if (subCols.length >= 2 && isTabularGrid(subCols, pageWidth)) {
+        r.type = 'table';
+        r.confidence = 0.72;
+      } else {
+        r.type = 'main_content';
+        r.confidence = 0.9;
+      }
+    } else if (r.columnCount > 1 && width < pageWidth * 0.28) {
+      r.type = 'sidebar';
+      r.confidence = 0.8;
+    } else {
+      r.type = 'main_content';
+      r.confidence = r.columnCount > 1 ? 0.8 : 0.9;
+    }
+  }
+  return finalOrdered;
 }
 
 /**
  * Region-graph reading-order sort supporting 1, 2, 3+ columns, full-width headings
- * between column sections, newspapers, magazines, sidebars, and paired TOC rows.
+ * between column sections, newspapers, magazines, sidebars, footnotes, and paired TOC rows.
  */
 export function sortBlocksByReadingOrder(
   blocks: readonly RawTextBlock[],
   pageWidth: number,
+  pageHeight?: number,
 ): RawTextBlock[] {
   if (blocks.length <= 1 || pageWidth <= 0) {
     return [...blocks];
   }
-  return analyzePageRegions(blocks, pageWidth).flatMap((region) => region.blocks);
+  return analyzePageRegions(blocks, pageWidth, pageHeight).flatMap((region) => region.blocks);
 }
 
 interface CandidateOccurrence {

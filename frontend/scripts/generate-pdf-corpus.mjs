@@ -266,6 +266,8 @@ function buildRichPdf(pages) {
     return objects.length;
   };
   const fontId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+  const boldFontId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>');
+  const italicFontId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique >>');
   const pageIds = [];
 
   for (const page of pages) {
@@ -335,7 +337,7 @@ function buildRichPdf(pages) {
       `<< /Length ${Buffer.byteLength(ops, 'binary')} >>\nstream\n${ops}\nendstream`,
     );
     const xObjDict = xObjRefs.length > 0 ? ` /XObject << ${xObjRefs.join(' ')} >>` : '';
-    const fontDict = ['/F1 ' + fontId + ' 0 R', ...extraFonts].join(' ');
+    const fontDict = ['/F1 ' + fontId + ' 0 R', '/FB ' + boldFontId + ' 0 R', '/FI ' + italicFontId + ' 0 R', ...extraFonts].join(' ');
     const pageId = addObj(
       `<< /Type /Page /Parent PAGES_REF /MediaBox [0 0 ${page.width ?? 612} ${page.height ?? 792}] /Resources << /Font << ${fontDict} >>${xObjDict} >> /Contents ${contentId} 0 R >>`,
     );
@@ -510,6 +512,137 @@ fixtures.push(
         ],
       })),
     ),
+  },
+);
+
+// Condition-coverage fixtures (25–31): poetry, inline styles, double-spaced prose,
+// cover-page median stability, dialogue vs math bars, ligatures/years, RTL multi-run Arabic.
+fixtures.push(
+  {
+    name: '25-poetry-verse-stanzas.pdf',
+    buf: buildRichPdf([
+      {
+        items: [
+          { x: 50, y: 740, size: 22, font: 'FB', text: 'The Breaker of Insignificance' },
+          { x: 50, y: 690, size: 12, text: 'Filth has laid siege over the bank of brisk waters,' },
+          { x: 50, y: 672, size: 12, text: 'The hour of emergence is upon now!' },
+          { x: 50, y: 654, size: 12, text: 'The swamp is rotten and red with slaughters,' },
+          { x: 50, y: 636, size: 12, text: 'Hurry, to the fury one must call now!' },
+          { x: 50, y: 602, size: 12, text: 'Fury, O Fury, arise from the slumber!' },
+          { x: 50, y: 584, size: 12, text: 'Like a lotus in mud, bloom and blow in wonder!' },
+          { x: 50, y: 566, size: 12, text: 'Obliterate the sins, make virtues anew,' },
+          { x: 50, y: 548, size: 12, text: 'Slay the musk with flame and thunder!' },
+          { x: 50, y: 490, size: 20, font: 'FB', text: 'Melancholic Mist' },
+          { x: 50, y: 446, size: 12, text: 'What to cling on,' },
+          { x: 50, y: 428, size: 12, text: 'To ignite a flame?' },
+          { x: 50, y: 410, size: 12, text: 'Doable or undoable,' },
+          { x: 50, y: 392, size: 12, text: 'My hopes flow to you.' },
+        ],
+      },
+    ]),
+  },
+  {
+    name: '26-inline-styles-superscript.pdf',
+    buf: buildRichPdf([
+      {
+        items: [
+          { x: 50, y: 740, size: 18, font: 'FB', text: 'Inline Typography Sample' },
+          { x: 50, y: 700, size: 12, font: 'F1', text: 'The ' },
+          { x: 75, y: 700, size: 12, font: 'FB', text: 'attention' },
+          { x: 128, y: 704, size: 8, font: 'F1', text: '[1]' },
+          { x: 140, y: 700, size: 12, font: 'F1', text: ' mechanism ' },
+          { x: 208, y: 700, size: 12, font: 'FI', text: 'scales' },
+          { x: 245, y: 700, size: 12, font: 'F1', text: ' cleanly across long books.' },
+        ],
+      },
+    ]),
+  },
+  {
+    name: '27-double-spaced-prose.pdf',
+    buf: buildRichPdf([
+      {
+        items: [
+          { x: 50, y: 720, size: 12, text: 'First line of a double-spaced academic paragraph that explains how' },
+          { x: 50, y: 696, size: 12, text: 'relative line leading prevents paragraphs from breaking into fragments' },
+          { x: 50, y: 672, size: 12, text: 'while preserving genuine blank-line boundaries between distinct ideas' },
+          { x: 50, y: 648, size: 12, text: 'across long-form essays and university papers.' },
+          { x: 50, y: 600, size: 12, text: 'Second paragraph begins cleanly after a real blank line separator.' },
+        ],
+      },
+    ]),
+  },
+  {
+    name: '28-cover-page-and-headers.pdf',
+    buf: buildRichPdf([
+      {
+        items: [
+          { x: 50, y: 770, size: 9, text: 'Annual Systems Journal - 1' },
+          { x: 70, y: 500, size: 32, font: 'FB', text: 'Collected Field Notes' },
+          { x: 140, y: 440, size: 22, text: 'Volume Four' },
+        ],
+      },
+      ...[2, 3, 4].map((p) => ({
+        items: [
+          { x: 50, y: 770, size: 9, text: `Annual Systems Journal - ${p}` },
+          { x: 50, y: 720, size: 15, font: 'FB', text: 'Key Concept Review' },
+          { x: 50, y: 680, size: 11, text: `Unique narrative prose on page ${p} verifying cover page immunity.` },
+          { x: 50, y: 656, size: 11, text: `Supporting sentence on page ${p} keeps median font accurate.` },
+          { x: 50, y: 632, size: 11, text: `Final sentence on page ${p} stays intact without noise.` },
+        ],
+      })),
+    ]),
+  },
+  {
+    name: '29-fiction-dialogue-and-math-bars.pdf',
+    buf: buildRichPdf([
+      {
+        items: [
+          { x: 50, y: 730, size: 12, text: '"Where are you going this late?" she asked quietly.' },
+          { x: 50, y: 696, size: 12, text: '|x + y| <= |x| + |y|' },
+          { x: 50, y: 660, size: 11, font: 'FB', text: 'Metric' },
+          { x: 300, y: 660, size: 11, font: 'FB', text: 'Count' },
+          { x: 50, y: 640, size: 11, text: 'Alpha' },
+          { x: 322, y: 640, size: 11, text: '9' },
+          { x: 50, y: 620, size: 11, text: 'Beta' },
+          { x: 298, y: 620, size: 11, text: '12,480' },
+        ],
+      },
+    ]),
+  },
+  {
+    name: '30-ligatures-and-unicode-hyphens.pdf',
+    buf: buildRichPdf([
+      {
+        unicodeStrings: [
+          { code: 1, unicode: 'ﬁle ﬂow ﬀects' },
+        ],
+        items: [
+          { x: 50, y: 740, size: 16, font: 'FB', text: 'Ligatures and Hyphenation' },
+          { x: 50, y: 700, size: 12, font: 'F2', hex: '01' },
+          { x: 50, y: 660, size: 12, text: 'The archi-' },
+          { x: 50, y: 644, size: 12, text: 'tecture preserves compounds like well-known.' },
+          { x: 270, y: 36, size: 12, text: '2024' },
+        ],
+      },
+    ]),
+  },
+  {
+    name: '31-rtl-multirun-arabic.pdf',
+    buf: buildRichPdf([
+      {
+        unicodeStrings: [
+          { code: 1, unicode: 'مرحبا' },
+          { code: 2, unicode: 'بالعالم' },
+          { code: 3, unicode: 'اليوم' },
+        ],
+        items: [
+          { x: 50, y: 740, size: 14, font: 'FB', text: 'RTL Multi-Run Ordering Fixture' },
+          { x: 240, y: 690, size: 12, font: 'F2', hex: '03' },
+          { x: 250, y: 690, size: 12, font: 'F2', hex: '02' },
+          { x: 260, y: 690, size: 12, font: 'F2', hex: '01' },
+        ],
+      },
+    ]),
   },
 );
 

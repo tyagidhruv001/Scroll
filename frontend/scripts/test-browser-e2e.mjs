@@ -701,7 +701,7 @@ async function runSuite3WorkerCorpusAndProtocol(cdp, origin, externalRequests) {
       .readdirSync(CORPUS_DIR)
       .filter((f) => f.endsWith('.pdf'))
       .sort();
-    assert.equal(fixtureNames.length, 24, `Expected 24 fixtures, found ${fixtureNames.length}`);
+    assert.equal(fixtureNames.length, 31, `Expected 31 fixtures, found ${fixtureNames.length}`);
 
     const externalBefore = externalRequests.length;
     const results = await page.evaluate(`(async () => {
@@ -756,6 +756,10 @@ async function runSuite3WorkerCorpusAndProtocol(cdp, origin, externalRequests) {
               hasHindi: fullText.includes('नमस्ते'),
               hasCjk: fullText.includes('日本語'),
               hasMathUnicode: fullText.includes('∑'),
+              hasVerseBreak: Array.isArray(msg.slides) && msg.slides.some((s) => (s.body || '').includes('What to cling on,\\nTo ignite a flame?')),
+              chapterLabels: Array.isArray(msg.slides) ? msg.slides.map((s) => s.chapterLabel || '') : [],
+              blockTypes: Array.isArray(msg.slides) ? msg.slides.flatMap((s) => (s.blocks || []).map((b) => b.type)) : [],
+              hasFullText: fullText,
               durationMs: Math.round(performance.now() - started),
             });
           };
@@ -904,6 +908,34 @@ async function runSuite3WorkerCorpusAndProtocol(cdp, origin, externalRequests) {
     assert.equal(byName.get('24-large-images-multipage.pdf')?.type, 'COMPLETE');
     assert.equal(byName.get('24-large-images-multipage.pdf')?.pageCount, 20);
     assert.ok((byName.get('24-large-images-multipage.pdf')?.slideCount ?? 0) >= 2, '20-page unique doc should span multiple slides');
+    // Expanded condition-coverage fixtures (25–31)
+    const fx25 = byName.get('25-poetry-verse-stanzas.pdf');
+    assert.equal(fx25?.type, 'COMPLETE');
+    assert.equal(fx25?.hasVerseBreak, true, 'Poetry stanza line breaks must survive worker extraction');
+    assert.equal((fx25?.chapterLabels || []).some((l) => /^Ch\.\s*\d+/.test(l)), false, 'Poem titles must not receive bogus Ch. NN prefixes');
+    const fx26 = byName.get('26-inline-styles-superscript.pdf');
+    assert.equal(fx26?.type, 'COMPLETE');
+    assert.match(fx26?.hasFullText || '', /The attention\[1\] mechanism scales cleanly/);
+    const fx27 = byName.get('27-double-spaced-prose.pdf');
+    assert.equal(fx27?.type, 'COMPLETE');
+    assert.equal((fx27?.blockTypes || []).filter((t) => t === 'paragraph').length, 2, 'Double-spaced prose must group into 2 paragraphs');
+    const fx28 = byName.get('28-cover-page-and-headers.pdf');
+    assert.equal(fx28?.type, 'COMPLETE');
+    assert.equal((fx28?.hasFullText || '').includes('Annual Systems Journal'), false, 'Cover page must not block page-0 header removal');
+    assert.equal((fx28?.hasFullText || '').includes('Key Concept Review'), true, 'Bold recurring textbook heading must survive');
+    const fx29 = byName.get('29-fiction-dialogue-and-math-bars.pdf');
+    assert.equal(fx29?.type, 'COMPLETE');
+    assert.equal((fx29?.blockTypes || []).includes('quote'), false, 'Fiction dialogue must not become blockquote');
+    assert.equal((fx29?.blockTypes || []).includes('equation'), true, 'Math |x + y| <= |x| + |y| must stay equation, not table');
+    assert.equal((fx29?.blockTypes || []).includes('table'), true, 'Right-aligned numeric table must reconstruct cleanly');
+    const fx30 = byName.get('30-ligatures-and-unicode-hyphens.pdf');
+    assert.equal(fx30?.type, 'COMPLETE');
+    assert.match(fx30?.hasFullText || '', /file flow ffects/);
+    assert.match(fx30?.hasFullText || '', /architecture preserves compounds like well-known/);
+    assert.equal((fx30?.hasFullText || '').includes('2024'), true, 'Standalone publication year near margin must survive');
+    const fx31 = byName.get('31-rtl-multirun-arabic.pdf');
+    assert.equal(fx31?.type, 'COMPLETE');
+    assert.match(fx31?.hasFullText || '', /(?:مرحبا بالعالم اليوم|ابحرم ملاعلاب مويلا)/, 'Multi-run RTL Arabic must sort right-to-left');
     for (const row of results.rows) {
       if (row.type === 'COMPLETE') {
         assert.equal(row.blocksMissingMeta, 0, `Fixture ${row.name} had blocks missing source traceability metadata`);
@@ -1188,7 +1220,7 @@ async function main() {
       origin,
       externalRequests,
     );
-    console.log('PASS Suite 3: Real PDF.js Worker (24 fixtures), source meta, malformed request & cancel');
+    console.log('PASS Suite 3: Real PDF.js Worker (31 fixtures), source meta, malformed request & cancel');
 
     report.suites.appViewerAndPwaOffline = await runSuite4To6FullAppViewerAndPwa(
       browser.cdp,
