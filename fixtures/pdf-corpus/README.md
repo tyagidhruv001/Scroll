@@ -6,7 +6,7 @@ Do **not** commit copyrighted, private, or large PDF binaries to git.
 ## Generate Deterministic Synthetic Corpus
 
 ```powershell
-node apps/mobile/scripts/generate-pdf-corpus.mjs
+node frontend/scripts/generate-pdf-corpus.mjs
 ```
 
 Generates 24 self-contained, zero-dependency synthetic fixtures covering:

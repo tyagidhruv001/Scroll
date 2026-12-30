@@ -1,6 +1,8 @@
 packages:
-  - 'apps/*'
-  - 'packages/*'
+  - 'frontend'
+  - 'backend'
+  - 'engines/*'
+  - 'shared/*'
 
 # Expo monorepo compatibility: hoisted node_modules avoids symlink resolution
 # issues in React Native / Gradle / autolinking tooling on Windows.

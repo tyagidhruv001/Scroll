@@ -57,7 +57,7 @@ jobs:
           node <<'EOF'
           const fs = require('node:fs');
           const path = require('node:path');
-          const dist = path.resolve('apps/mobile/dist');
+          const dist = path.resolve('frontend/dist');
           const required = [
             'index.html',
             'manifest.webmanifest',
@@ -83,7 +83,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: mobile-web-dist
-          path: apps/mobile/dist/
+          path: frontend/dist/
           if-no-files-found: error
           retention-days: 7
 
@@ -108,10 +108,10 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: mobile-web-dist
-          path: apps/mobile/dist/
+          path: frontend/dist/
 
       - name: Generate deterministic PDF regression corpus
-        run: node apps/mobile/scripts/generate-pdf-corpus.mjs
+        run: node frontend/scripts/generate-pdf-corpus.mjs
 
       - name: Run headless Chromium E2E suite
         shell: bash
@@ -121,4 +121,4 @@ jobs:
             echo "No Chromium/Chrome binary found on runner." >&2
             exit 1
           fi
-          CHROME_PATH="$CHROME_BIN" node apps/mobile/scripts/test-browser-e2e.mjs
+          CHROME_PATH="$CHROME_BIN" node frontend/scripts/test-browser-e2e.mjs
